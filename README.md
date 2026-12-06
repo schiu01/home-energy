@@ -1,7 +1,7 @@
 # Alectra Green Button: downloader and usage analytics
 
 Downloads your hourly electricity data from Alectra Utilities in Green Button
-format, keeps it in MySQL, and analyses it: daily and monthly
+format, keeps it in a database (SQLite or MySQL, your choice), and analyses it: daily and monthly
 trends, time-of-day patterns, always-on load, unusual days, and **which Ontario
 price plan (Time-of-Use, Ultra-Low Overnight or Tiered) is cheapest for you**.
 
@@ -15,36 +15,45 @@ cd /opt/green_button
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m playwright install chromium   # add --with-deps on a fresh machine
-cp config.example.toml config.toml                # then fill in [mysql] (and [gbportal] for downloads)
-chmod 600 config.toml
-./gb db init                                      # create the MySQL tables; prints the invite code
-./gb users add YOURNAME --admin                   # your account (prompts for a password)
+./gb setup                                        # choose SQLite or MySQL, create tables and your admin account
 ./gb db migrate-sqlite                            # only if you have an old data/usage.db to bring over
 ```
 
-MySQL settings live under `[mysql]` in `config.toml` (host, port, user, password,
-database; `GB_MYSQL_PASSWORD` overrides the password). The tables are `users`,
-`sessions`, `readings` (per user, hourly), `imports`, `reports` (each user's
-cached dashboard) and `settings` (invite code). CLI data commands (`download`,
-`import`, `analyze`, `report`, `export`, `status`) work on **your** account: the
-only admin, or `owner = "NAME"` under `[web]`, or `--user NAME`.
+`gb setup` asks where to keep accounts and usage data:
+
+| | SQLite | MySQL / MariaDB |
+|---|---|---|
+| Install | Nothing: one file, `data/home-energy.db` by default | An existing server; create the database and a user first |
+| Good for | You and a handful of friends | Many users, or if you already run MySQL |
+| Backups | Copy the file (`sqlite3 data/home-energy.db ".backup backup.db"` while running) | `mysqldump` |
+
+It writes the choice to `config.toml` (readable only by you), creates the tables,
+the sign-up invite code and the encryption key for saved Alectra details, and your
+administrator account. To set things up by hand instead, copy
+`config.example.toml` to `config.toml`, set `[database]` (`backend = "sqlite"` with
+`path`, or `backend = "mysql"` plus the `[mysql]` table), then run `./gb db init` and
+`./gb users add YOURNAME --admin`. A config with `[mysql]` but no `[database]` uses
+MySQL; `GB_MYSQL_PASSWORD` overrides the MySQL password.
+
+The tables are `users`, `sessions`, `readings` (per user, hourly), `imports`,
+`reports` (each user's cached dashboard), `alectra_links` (automatic downloads) and
+`settings` (invite code). CLI data commands (`download`, `import`, `analyze`,
+`report`, `export`, `status`) work on **your** account: the only admin, or
+`owner = "NAME"` under `[web]`, or `--user NAME`.
 
 ## Quick start
 
-Put the details from your Alectra bill in `config.toml`:
+Save the details from your Alectra bill (account name, account number, phone) for your
+account, either on the web app's **Upload** page under *Automatic download from Alectra*
+or on the command line:
 
-```toml
-method = "gbportal"
-[gbportal]
-account_name = "JANE DOE"
-account_number = "1234567890"
-phone = "905-555-0123"
+```bash
+./gb users set-alectra YOURNAME   # prompts for the three details; stored encrypted in the database
 ```
 
 Then:
 
 ```bash
-chmod 600 config.toml
 ./gb inspect               # optional first check: signs in and lists what the download page offers
 ./gb download --report     # fetch data, import it, rebuild the dashboard
 ./gb analyze               # summary in the terminal
@@ -54,7 +63,10 @@ This uses Alectra's **Green Button portal**
 ([alectrautilitiesgbportal.savagedata.com](https://alectrautilitiesgbportal.savagedata.com/)),
 which identifies you by account name, account number and phone number. There's no
 password or CAPTCHA, so scheduled downloads just work. These three details act as your
-key to your usage data, so keep `config.toml` private.
+key to your usage data, so they're stored encrypted in the database (the key is
+`data/secret.key`, readable only by you) and never in `config.toml`. Configs from older
+versions that still have them under `[gbportal]` are moved with `./gb db move-alectra`
+(this also deletes them from the file); downloads also move them automatically.
 
 ### Signing in to My Alectra (only for `method = "portal"`)
 
@@ -103,7 +115,8 @@ nginx forwarding `/energy/` to it. Install both once (needs sudo):
 sudo ./deploy/install-nginx.sh --domain example.com   # your HTTPS domain; leave out for LAN only
 ```
 
-This creates the MySQL tables, installs and starts `greenbutton-web.service`,
+This creates the database tables, installs and starts `greenbutton-web.service`
+(allowed to write to the SQLite folder when you use SQLite),
 installs `deploy/nginx-greenbutton.conf` as `/etc/nginx/snippets/greenbutton.conf`
 (included in the LAN default server and your domain's Certbot-managed HTTPS server, with a
 backup and automatic rollback if `nginx -t` fails), and removes the old nginx
@@ -117,6 +130,14 @@ choose a username and password, then upload XML files on the **Upload** page; th
 page explains how to get them from Alectra's Green Button portal. Each person sees
 only their own data. Uploads are merged, so overlapping files are fine.
 
+**Admin page:** administrators get an **Admin** tab in the web app. It lists everyone
+who signed up (data, bills, last login, automatic-download status) and lets you show,
+change or close the invite code, reset passwords, rename, change the price plan,
+make or remove admins, block or unblock, set up or remove Alectra details, and delete
+data or accounts. A blocked account is logged out, can't log in and isn't downloaded
+for; its data is kept. You can't block, demote or delete yourself there. The same
+tasks are available on the command line:
+
 | Task | Command |
 |---|---|
 | Show / change / close the invite code | `gb invite`, `gb invite --new`, `gb invite --set CODE`, `gb invite --off` |
@@ -125,6 +146,7 @@ only their own data. Uploads are merged, so overlapping files are fine.
 | Add an account yourself | `gb users add NAME [--admin]` |
 | Remove an account and its data | `gb users delete NAME` |
 | Admin rights | `gb users make-admin NAME`, `gb users remove-admin NAME` |
+| Block / unblock an account | `gb users block NAME`, `gb users unblock NAME` |
 | Logs | `journalctl -u greenbutton-web -f` |
 | After updating the code | `sudo systemctl restart greenbutton-web` |
 
@@ -143,8 +165,8 @@ each account's status, and `gb --user NAME download` runs one account now.
 - The details are encrypted (Fernet) in the `alectra_links` table with the key in
   `data/secret.key`, created by `gb db init`. **Back up that file**: without it the
   saved details can't be read and people have to enter them again.
-- Other people's downloaded files are deleted once imported (the readings are in
-  MySQL). If a download fails, a screenshot is kept in `data/debug/u<id>/`; it shows
+- Other people's downloaded files are deleted once imported (the readings are in the
+  database). If a download fails, a screenshot is kept in `data/debug/u<id>/`; it shows
   their account details, so delete it once you've looked.
 - After 5 failed daily runs in a row (e.g. wrong details), automatic download pauses
   itself and the Upload page asks the person to check their details.
@@ -155,7 +177,7 @@ Sessions last 30 days from last use. Logins are rate-limited (8 failures per IP
 and username per 15 minutes) and so are sign-ups (5 per IP per hour). State-changing
 requests need a custom header and a same-site Origin (CSRF protection). Uploads
 must be XML (no DOCTYPE), 25 MB per file and 30 files per batch. You, as the server
-admin, can read everyone's data in MySQL; the Account page tells users that.
+admin, can read everyone's data in the database; the Account page tells users that.
 
 `gb report` still writes `data/report.html`, a single-file snapshot of your own
 dashboard that opens from disk.
@@ -226,8 +248,8 @@ saves a screenshot plus a list of the page's controls to `data/debug/`. Adjust
 `sudo ./deploy/install-nginx.sh` installs two system timers (running as you):
 
 - `greenbutton.timer`, daily at about 7:30: `gb download --all` downloads for every
-  account with automatic download on, plus your own account from the `[gbportal]`
-  details in `config.toml`.
+  account with automatic download on (yours included), using the details saved in
+  the database.
 - `greenbutton-queue.timer`, every 10 minutes: `gb download --queued` runs the
   "Download now" requests from the web app.
 
@@ -252,7 +274,9 @@ Alectra's interval data usually lags by a day or two, so a daily run is plenty.
 | `gb report [--start D --end D] [--out FILE]` | Rebuild your cached dashboard and the standalone `data/report.html` |
 | `gb export [--out FILE]` | All readings as CSV (local time) |
 | `gb status` | What's in the database |
-| `gb db init` / `gb db migrate-sqlite [--sqlite FILE]` | Create the MySQL tables / copy an old SQLite database into your account |
+| `gb setup [--backend sqlite\|mysql]` | First-time setup: database choice, tables, admin account |
+| `gb db init` / `gb db migrate-sqlite [--sqlite FILE]` | Create the tables / copy an old single-user `usage.db` into your account |
+| `gb db move-alectra` | Move Alectra details left under `[gbportal]` in `config.toml` by older versions into your account in the database, and delete them from the file |
 | `gb users list\|add\|reset-password\|delete\|make-admin\|remove-admin [NAME]` | Manage accounts |
 | `gb users set-alectra NAME` / `clear-alectra NAME` | Save (prompts, stored encrypted) / remove someone's Alectra details for automatic download |
 | `gb invite [--new \| --set CODE \| --off]` | Sign-up invite code |
@@ -290,10 +314,10 @@ to `config.toml`.
 ```
 greenbutton/
   parser.py     ESPI XML and CSV parsing -> readings (UTC, kWh)
-  db.py         MySQL connection and schema (`gb db init`)
-  store.py      Per-user readings and import history in MySQL (upsert); reads the old SQLite file
+  db.py         Database connection and schema for SQLite and MySQL (`gb db init`)
+  store.py      Per-user readings and import history (upsert); reads the old single-user file
   auth.py       Accounts (scrypt), sessions, invite code
-  dashboards.py Builds and caches each user's dashboard in MySQL
+  dashboards.py Builds and caches each user's dashboard in the database
   autodownload.py  Automatic downloads per account (encrypted Alectra details, daily + queue runs)
   server.py     The web app: pages, login/sign-up, uploads, per-user data (`gb serve`)
   download.py   Portal automation (Playwright) and Connect My Data OAuth client

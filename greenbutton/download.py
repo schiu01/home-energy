@@ -479,18 +479,11 @@ def _digits(s: str) -> str:
     return re.sub(r"\D", "", s or "")
 
 
-def _gb_identity(cfg: dict) -> tuple[str, str, str]:
-    name = os.environ.get("ALECTRA_ACCOUNT_NAME") or cfg.get("account_name", "")
-    number = _digits(os.environ.get("ALECTRA_ACCOUNT_NUMBER") or str(cfg.get("account_number", "")))
-    phone = _digits(os.environ.get("ALECTRA_PHONE") or str(cfg.get("phone", "")))
-    return name.strip(), number, phone
-
-
 def _gb_sign_in(page, name: str, number: str, phone: str, *, ask_code=None, log=print) -> None:
     missing = [k for k, v in (("account_name", name), ("account_number", number), ("phone", phone)) if not v]
     if missing:
-        raise DownloadError("Set " + ", ".join(missing) + " under [gbportal] in config.toml (or ALECTRA_ACCOUNT_NAME, "
-                            "ALECTRA_ACCOUNT_NUMBER, ALECTRA_PHONE). They're on your Alectra bill.")
+        raise DownloadError("Missing " + ", ".join(missing) + ". Save the Alectra details on the web app's Upload "
+                            "page or with `gb users set-alectra NAME`; they're on your Alectra bill.")
     if len(number) != 10:
         log(f"Warning: the account number has {len(number)} digits; the portal expects 10.")
     if len(phone) == 11 and phone.startswith("1"):
@@ -571,9 +564,11 @@ def gbportal_download(profile_dir: Path, out_dir: Path, cfg: dict, *, start: dat
         start = earliest
     out_dir.mkdir(parents=True, exist_ok=True)
     debug_dir = debug_dir or out_dir.parent / "debug"
-    # identity = (name, number, phone) given explicitly (another user's saved details): used as-is,
-    # never overridden by the ALECTRA_* environment variables meant for the owner.
-    name, number, phone = (identity[0].strip(), _digits(identity[1]), _digits(identity[2])) if identity else _gb_identity(cfg)
+    # identity = (name, number, phone): the account's details saved (encrypted) in the database.
+    if not identity:
+        raise DownloadError("No Alectra details saved for this account. Add them on the web app's Upload page "
+                            "(Automatic download) or with `gb users set-alectra NAME`.")
+    name, number, phone = identity[0].strip(), _digits(identity[1]), _digits(identity[2])
     with _playwright()() as p:
         ctx, page = _launch(p, profile_dir, headless=headless)
         try:

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import getpass
+import os
 
 from . import analytics, auth, autodownload, dashboards, db, download, parser, report, sample, webdata
 from .rates import RateBook
@@ -35,7 +36,7 @@ class Ctx:
         self.data_dir = data_dir
         self.downloads = data_dir / "downloads"
         self.profile = data_dir / "browser-profile"
-        self.sqlite_path = data_dir / "usage.db"  # pre-MySQL database, read by `gb db migrate-sqlite`
+        self.sqlite_path = data_dir / "usage.db"  # the original single-user database, read by `gb db migrate-sqlite`
         self.username = getattr(args, "user", None) or (self.cfg.get("web") or {}).get("owner")
         self._conn = None
         self.portal = self.cfg.get("portal", {})
@@ -67,13 +68,18 @@ def _import(ctx: Ctx, paths, kind: str = "import") -> int:
     total = 0
     for p in parser.iter_files(paths):
         try:
-            readings = parser.parse_file(p)
+            data = p.read_bytes()
+            if p.suffix.lower() == ".xml" and parser.has_bills(data):
+                readings, bills = parser.parse_green_button(data)
+            else:
+                readings, bills = parser.parse_file(p), []
         except parser.ParseError as exc:
             print(f"  ! {p}: {exc}", file=sys.stderr)
             continue
-        n = st.add(readings, str(p), kind=kind)
-        total += n
-        print(f"  imported {n:,} readings from {p.name}")
+        n = st.add(readings, str(p), kind=kind) if readings else 0
+        nb = st.add_bills(bills, str(p), kind=kind) if bills else 0
+        total += n + nb
+        print(f"  imported {n:,} readings" + (f" and {nb} bills" if nb else "") + f" from {p.name}")
     span = st.span()
     if span:
         print(f"{ctx.user().username} now has {st.count():,} readings, "
@@ -95,30 +101,46 @@ def cmd_login(ctx: Ctx, args) -> None:
                           debug_dir=ctx.data_dir / "debug")
 
 
+def _owner(ctx: Ctx):
+    return auth.owner(ctx.conn(), (ctx.cfg.get("web") or {}).get("owner"))
+
+
+def _identity(ctx: Ctx, u: auth.User) -> tuple[str, str, str]:
+    """The account's Alectra details, from the database (moving old config.toml ones there first)."""
+    kp = autodownload.key_path(ctx.cfg, ROOT)
+    autodownload.ensure_key(kp)
+    fernet = autodownload.load_fernet(kp)
+    try:
+        autodownload.move_config_details(ctx.conn(), fernet, ctx.cfg, _owner(ctx))
+        ident = autodownload.saved_identity(ctx.conn(), fernet, u.id)
+    except autodownload.SetupError as exc:
+        sys.exit(str(exc))
+    if not ident:
+        sys.exit(f"No Alectra details saved for {u.username}. Add them on the web app's Upload page "
+                 f"(Automatic download) or with `gb users set-alectra {u.username}`.")
+    return ident
+
+
 def cmd_download(ctx: Ctx, args) -> None:
     if args.all or args.queued:
         db.init_schema(ctx.conn())
-        owner = auth.owner(ctx.conn(), (ctx.cfg.get("web") or {}).get("owner"))
+        owner = _owner(ctx)
         fails = autodownload.run(ctx.conn(), ctx.cfg, root=ROOT, data_dir=ctx.data_dir,
                                  mode="all" if args.all else "queued", owner=owner,
                                  rebuild=autodownload.rebuild_dashboard(ctx.conn(), ctx.rates))
         if fails:
             sys.exit(f"{fails} account(s) failed; see above.")
         return
-    if ctx.username:  # another account with saved Alectra details
+    method = args.method or ctx.cfg.get("method", "gbportal")
+    identity = _identity(ctx, ctx.user()) if method == "gbportal" else None
+    own = _owner(ctx)
+    if ctx.username and not (own and own.id == ctx.user().id):  # someone else's account: don't keep their files
         u = ctx.user()
-        status = autodownload.link_status(ctx.conn(), None, u.id)
-        if status["configured"]:
-            fernet = autodownload.load_fernet(autodownload.key_path(ctx.cfg, ROOT))
-            with ctx.conn().cursor() as cur:
-                cur.execute("SELECT details FROM alectra_links WHERE user_id=%s", (u.id,))
-                d = json.loads(fernet.decrypt(cur.fetchone()[0]))
-            n = autodownload.download_into(ctx.conn(), u, (d["account_name"], d["account_number"], d["phone"]),
-                                           cfg=ctx.cfg, data_dir=ctx.data_dir, keep_files=False)
-            print(f"{u.username}: {n:,} readings imported.")
-            if args.report:
-                autodownload.rebuild_dashboard(ctx.conn(), ctx.rates)(u)
-            return
+        n = autodownload.download_into(ctx.conn(), u, identity, cfg=ctx.cfg, data_dir=ctx.data_dir, keep_files=False)
+        print(f"{u.username}: {n:,} readings imported.")
+        if args.report:
+            autodownload.rebuild_dashboard(ctx.conn(), ctx.rates)(u)
+        return
     st = ctx.store()
     span = st.span()
     st.close()
@@ -129,11 +151,11 @@ def cmd_download(ctx: Ctx, args) -> None:
         start = parser.to_local(span[1]).date() - timedelta(days=3)
     else:  # first run: Alectra keeps up to ~26 months
         start = end - timedelta(days=int(ctx.portal.get("initial_days", 790)))
-    method = args.method or ctx.cfg.get("method", "gbportal")
     if method == "gbportal":
         paths = download.gbportal_download(
-            ctx.data_dir / "browser-gbportal", ctx.downloads, ctx.cfg.get("gbportal", {}), start=start, end=end,
-            headless=not args.show_browser, debug_dir=ctx.data_dir / "debug", ask_code=_ask_code())
+            ctx.data_dir / "browser-gbportal" / f"u{ctx.user().id}", ctx.downloads, ctx.cfg.get("gbportal", {}),
+            start=start, end=end, headless=not args.show_browser, debug_dir=ctx.data_dir / "debug",
+            ask_code=_ask_code(), identity=identity)
     elif method == "connect":
         client = download.ConnectClient(ctx.cfg.get("connect", {}), ctx.data_dir / "connect-token.json")
         paths = [client.fetch(ctx.downloads, start, end)]
@@ -144,6 +166,12 @@ def cmd_download(ctx: Ctx, args) -> None:
             username=ctx.portal.get("username"), password=ctx.portal.get("password"),
             headless=not args.show_browser)]
     _import(ctx, paths, kind="download")
+    if method == "gbportal" and autodownload.bills_due(ctx.store()):
+        try:
+            nb = autodownload.fetch_bills(ctx.conn(), ctx.user(), identity, cfg=ctx.cfg, data_dir=ctx.data_dir)
+            print(f"Bills: {nb} downloaded.")
+        except download.DownloadError as exc:
+            print(f"Bills not downloaded: {exc}", file=sys.stderr)
     if args.report:
         cmd_report(ctx, args)
 
@@ -154,9 +182,10 @@ def _ask_code():
 
 
 def cmd_inspect(ctx: Ctx, args) -> None:
-    download.gbportal_download(ctx.data_dir / "browser-gbportal", ctx.downloads, ctx.cfg.get("gbportal", {}),
+    u = ctx.user()
+    download.gbportal_download(ctx.data_dir / "browser-gbportal" / f"u{u.id}", ctx.downloads, ctx.cfg.get("gbportal", {}),
                                headless=not args.show_browser, debug_dir=ctx.data_dir / "debug",
-                               ask_code=_ask_code(), inspect=True)
+                               ask_code=_ask_code(), inspect=True, identity=_identity(ctx, u))
 
 
 def cmd_connect_auth(ctx: Ctx, args) -> None:
@@ -267,30 +296,125 @@ def cmd_sample(ctx: Ctx, args) -> None:
 def cmd_status(ctx: Ctx, args) -> None:
     st = ctx.store()
     span = st.span()
-    s = db.settings_from(ctx.cfg)
-    print(f"Database: mysql {s['user']}@{s['host']}:{s['port']}/{s['database']}, account {ctx.user().username}")
+    print(f"Database: {db.describe(ctx.cfg)}, account {ctx.user().username}")
     if span:
         print(f"  {st.count():,} readings, {parser.to_local(span[0]):%Y-%m-%d %H:%M} to "
               f"{parser.to_local(span[1]):%Y-%m-%d %H:%M}")
     else:
         print("  empty")
-    name, number, phone = download._gb_identity(ctx.cfg.get("gbportal", {}))
     method = ctx.cfg.get("method", "gbportal")
     print(f"Download method: {method}")
     if method == "gbportal":
-        print(f"  Green Button portal details: {'complete' if name and number and phone else 'missing; set [gbportal] in config.toml'}")
+        link = autodownload.link_status(ctx.conn(), None, ctx.user().id)
+        print("  Alectra details: " + ("saved in the database (encrypted)" + ("" if link["enabled"] else ", paused")
+                                       if link["configured"] else
+                                       f"none saved; add them on the Upload page or with `gb users set-alectra {ctx.user().username}`"))
+        if any((ctx.cfg.get("gbportal") or {}).get(k) for k in autodownload.CONFIG_KEYS):
+            print("  config.toml still has Alectra details under [gbportal]: run `gb db move-alectra`")
     else:
         print(f"  My Alectra session saved: {'yes' if ctx.profile.exists() else 'no (run gb login)'}")
     st.close()
 
+
+
+# ---------------------------------------------------------------- first-time setup
+
+def _ask(prompt: str, default: str = "") -> str:
+    v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+    return v or default
+
+
+def _toml_str(v: str) -> str:
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _replace_tables(text: str, names: set[str], new_block: str) -> str:
+    """Drop the [name] tables (header to next header) from TOML text and append new_block."""
+    out, skip = [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            skip = stripped.strip("[] ") in names
+        elif stripped.startswith("[["):
+            skip = False
+        if not skip:
+            out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out) + "\n\n" + new_block
+
+
+def cmd_setup(ctx: Ctx, args) -> None:
+    if not sys.stdin.isatty():
+        sys.exit("Run `gb setup` in a terminal; it asks a few questions.")
+    path = ctx.config_path
+    print("Home Energy setup\n")
+    if path.exists() and (ctx.cfg.get("database") or ctx.cfg.get("mysql")):
+        print(f"{path} already has database settings ({db.describe(ctx.cfg)}).")
+        if _ask("Replace them? (y/N)", "n").lower() not in ("y", "yes"):
+            sys.exit("Nothing changed.")
+    choice = args.backend
+    while choice not in ("sqlite", "mysql"):
+        print("Where should accounts and usage data be stored?\n"
+              "  1) SQLite: a single file on this server. Nothing else to install; fine for you and a few friends.\n"
+              "  2) MySQL: an existing MySQL/MariaDB server. Better for many users or if you already run MySQL.")
+        choice = {"1": "sqlite", "2": "mysql", "sqlite": "sqlite", "mysql": "mysql"}.get(_ask("Choose 1 or 2", "1").lower())
+
+    if choice == "sqlite":
+        rel = _ask("SQLite database file", "data/home-energy.db")
+        block = ("# Where accounts and usage data are kept: \"sqlite\" (one file) or \"mysql\".\n"
+                 f"[database]\nbackend = \"sqlite\"\npath = {_toml_str(rel)}\n")
+        new_cfg = {"database": {"backend": "sqlite", "path": rel}}
+    else:
+        while True:
+            m = {"host": _ask("MySQL host", "127.0.0.1"), "port": int(_ask("MySQL port", "3306")),
+                 "user": _ask("MySQL user", "home_energy"), "database": _ask("Database name", "homeenergy")}
+            m["password"] = getpass.getpass("MySQL password: ")
+            new_cfg = {"database": {"backend": "mysql"}, "mysql": m}
+            try:
+                db.connect(new_cfg).close()
+                print("Connected.")
+                break
+            except db.DBError as exc:
+                print(f"  {exc}\n  Check the details (the database and user must already exist) and try again.")
+        block = ("# Where accounts and usage data are kept: \"sqlite\" (one file) or \"mysql\".\n"
+                 "[database]\nbackend = \"mysql\"\n\n"
+                 "# GB_MYSQL_PASSWORD in the environment overrides the password.\n"
+                 f"[mysql]\nhost = {_toml_str(m['host'])}\nport = {m['port']}\nuser = {_toml_str(m['user'])}\n"
+                 f"password = {_toml_str(m['password'])}\ndatabase = {_toml_str(m['database'])}\n")
+
+    base = path.read_text() if path.exists() else (ROOT / "config.example.toml").read_text()
+    path.write_text(_replace_tables(base, {"database", "mysql"}, block))
+    os.chmod(path, 0o600)
+    print(f"Saved {path} (readable only by you).")
+
+    ctx.cfg = load_config(path)
+    ctx._conn = None
+    cmd_db(ctx, argparse.Namespace(action="init", sqlite=None))
+
+    if not auth.list_users(ctx.conn()):
+        print("\nCreate your administrator account.")
+        while True:
+            try:
+                name = auth.check_username(_ask("Username"))
+                if auth.get_user(ctx.conn(), username=name):
+                    raise auth.AuthError("That username is taken.")
+                u = auth.create_user(ctx.conn(), name, _prompt_password(), is_admin=True)
+                break
+            except auth.AuthError as exc:
+                print(f"  {exc}")
+        print(f"Created {u.username} (admin).")
+    print("\nNext steps:\n"
+          "  ./gb db migrate-sqlite          bring over data from an old data/usage.db (if you have one)\n"
+          "  sudo ./deploy/install-nginx.sh --domain example.com   publish the web app\n"
+          "  ./gb invite                     the code friends need to sign up")
 
 # ---------------------------------------------------------------- database, users, web app
 
 def cmd_db(ctx: Ctx, args) -> None:
     if args.action == "init":
         db.init_schema(ctx.conn())
-        s = db.settings_from(ctx.cfg)
-        print(f"Tables ready in {s['database']} (users, sessions, readings, imports, reports, alectra_links, settings).")
+        print(f"Tables ready in {db.describe(ctx.cfg)} (users, sessions, readings, imports, reports, alectra_links, settings).")
         kp = autodownload.key_path(ctx.cfg, ROOT)
         if autodownload.ensure_key(kp):
             print(f"Created the encryption key for saved Alectra details: {kp} (back it up; without it they can't be read)")
@@ -298,6 +422,19 @@ def cmd_db(ctx: Ctx, args) -> None:
             code = auth.new_invite_code()
             db.set_setting(ctx.conn(), "invite_code", code)
             print(f"Invite code for sign-ups: {code}   (change it with `gb invite --new`)")
+    elif args.action == "move-alectra":
+        db.init_schema(ctx.conn())
+        kp = autodownload.key_path(ctx.cfg, ROOT)
+        autodownload.ensure_key(kp)
+        try:
+            found = autodownload.move_config_details(ctx.conn(), autodownload.load_fernet(kp), ctx.cfg, _owner(ctx),
+                                                     config_path=ctx.config_path)
+        except autodownload.SetupError as exc:
+            sys.exit(f"Not moved: {exc}")
+        if not found and not any((ctx.cfg.get("gbportal") or {}).get(k) for k in autodownload.CONFIG_KEYS):
+            print("config.toml has no Alectra details; nothing to move.")
+    elif args.action == "where":  # for the installer: folder the web app must be able to write to
+        print(db.sqlite_path(ctx.cfg).parent if db.backend(ctx.cfg) == "sqlite" else "")
     elif args.action == "migrate-sqlite":
         db.init_schema(ctx.conn())
         src = Path(args.sqlite or ctx.sqlite_path)
@@ -333,12 +470,14 @@ def cmd_users(ctx: Ctx, args) -> None:
         with c.cursor() as cur:
             cur.execute("SELECT user_id, enabled, last_status FROM alectra_links")
             auto = {uid: ("on" if en else "paused") + (f" ({st})" if st else "") for uid, en, st in cur.fetchall()}
-        print(f"{'user':<20}{'admin':<7}{'hours of data':>14}  {'data to':<12}{'auto download':<16}{'created':<18}last login")
+        print(f"{'user':<20}{'role':<9}{'hours of data':>14}  {'data to':<12}{'auto download':<16}{'created':<18}last login")
         for r in rows:
             last = parser.to_local(datetime.fromtimestamp(r["last_reading"], tz=timezone.utc)).strftime("%Y-%m-%d") \
                 if r["last_reading"] else "–"
-            print(f"{r['username']:<20}{'yes' if r['is_admin'] else '':<7}{r['hours']:>14,}  {last:<12}{auto.get(r['id'], '–'):<16}"
-                  f"{r['created_at']:%Y-%m-%d %H:%M}  {r['last_login_at'] or '–'}")
+            role = "blocked" if r["blocked"] else "admin" if r["is_admin"] else ""
+            print(f"{r['username']:<20}{role:<9}{r['hours']:>14,}  {last:<12}{auto.get(r['id'], '–'):<16}"
+                  f"{db.as_dt(r['created_at']):%Y-%m-%d %H:%M}  "
+                  f"{db.as_dt(r['last_login_at']).strftime('%Y-%m-%d %H:%M') if r['last_login_at'] else '–'}")
         return
     if not args.name:
         sys.exit("Give a username.")
@@ -377,6 +516,9 @@ def cmd_users(ctx: Ctx, args) -> None:
     elif args.action == "clear-alectra":
         autodownload.delete_link(c, u.id)
         print(f"Removed {u.username}'s saved Alectra details; their existing data stays.")
+    elif args.action in ("block", "unblock"):
+        auth.set_blocked(c, u.id, args.action == "block")
+        print(f"{u.username} is {'blocked: they were logged out, can' + chr(39) + 't log in and aren' + chr(39) + 't downloaded for' if args.action == 'block' else 'unblocked'}.")
     elif args.action in ("make-admin", "remove-admin"):
         auth.set_admin(c, u.id, args.action == "make-admin")
         print(f"{u.username} is {'now' if args.action == 'make-admin' else 'no longer'} an admin.")
@@ -459,13 +601,17 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("status", help="show what data is stored")
 
-    p = sub.add_parser("db", help="MySQL setup: create tables, or copy the old SQLite data into an account")
-    p.add_argument("action", choices=["init", "migrate-sqlite"])
+    p = sub.add_parser("setup", help="first-time setup: choose SQLite or MySQL, create the tables and your admin account")
+    p.add_argument("--backend", choices=["sqlite", "mysql"], help="skip the question")
+
+    p = sub.add_parser("db", help="database: create tables (init), copy an old data/usage.db into an account "
+                       "(migrate-sqlite), move Alectra details from config.toml into the database (move-alectra)")
+    p.add_argument("action", choices=["init", "migrate-sqlite", "where", "move-alectra"])
     p.add_argument("--sqlite", help="SQLite file to copy (default: data/usage.db)")
 
     p = sub.add_parser("users", help="manage web accounts")
     p.add_argument("action", choices=["list", "add", "reset-password", "delete", "make-admin", "remove-admin",
-                                      "set-alectra", "clear-alectra"])
+                                      "set-alectra", "clear-alectra", "block", "unblock"])
     p.add_argument("name", nargs="?")
     p.add_argument("--admin", action="store_true", help="with add: make the account an admin")
 
@@ -484,7 +630,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         {"login": cmd_login, "download": cmd_download, "inspect": cmd_inspect, "connect-auth": cmd_connect_auth, "import": cmd_import,
          "analyze": cmd_analyze, "report": cmd_report, "export": cmd_export, "sample": cmd_sample,
-         "status": cmd_status, "db": cmd_db, "users": cmd_users, "invite": cmd_invite,
+         "status": cmd_status, "setup": cmd_setup, "db": cmd_db, "users": cmd_users, "invite": cmd_invite,
          "serve": cmd_serve}[args.cmd](ctx, args)
     except download.DownloadError as exc:
         sys.exit(f"Download failed: {exc}")

@@ -24,6 +24,7 @@
         <a href="#shift" data-tab="shift">Shift what-if</a>
         <a href="#data" data-tab="data">Data</a>
         <a href="#upload" data-tab="upload" data-server>Upload</a>
+        <a href="#admin" data-tab="admin" data-server data-admin hidden>Admin</a>
       </nav>
       <a class="user-link" id="user-link" href="#account" hidden title="Your account"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 12a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zm0 2c-4.4 0-8 2.2-8 5v2h16v-2c0-2.8-3.6-5-8-5z"/></svg><span id="user-name"></span></a>
       <button class="icon-btn" id="theme" title="Toggle light/dark" aria-label="Toggle light or dark theme">
@@ -77,6 +78,14 @@
         <p class="sub" id="pj-note"></p>
       </div>
       <div class="plan-cards" id="pj-plans" hidden></div>
+      <div class="card" id="bl-card">
+        <div class="card-head">
+          <div><h2 id="bl-title">Your last 3 bills</h2><p class="sub" id="bl-sub"></p></div>
+          <div class="seg" id="bl-basis" hidden></div>
+        </div>
+        <div class="bill-grid" id="bl-grid"></div>
+        <p class="sub" id="bl-note" style="margin:12px 0 0"></p>
+      </div>
       <div class="card"><h2>Key findings</h2><ul class="insights" id="insights"></ul></div>
 
       <div class="card">
@@ -307,7 +316,7 @@
             <label class="fld">Account number<input name="account_number" autocomplete="off" inputmode="numeric" maxlength="14" placeholder="10 digits"></label>
             <label class="fld">Phone number<input name="phone" autocomplete="off" inputmode="tel" maxlength="20" placeholder="(905) 555-0123"></label>
           </div>
-          <label class="check"><input type="checkbox" name="consent"> I allow this site to sign in to Alectra's Green Button portal with these details and download my electricity usage once a day. I can pause or remove this at any time.</label>
+          <label class="check"><input type="checkbox" name="consent"> I allow this site to sign in to Alectra's Green Button portal with these details and download my electricity usage and billing data once a day. I can pause or remove this at any time.</label>
           <p class="form-msg" id="auto-msg" role="status"></p>
           <div class="btn-row"><button class="btn primary" type="submit">Save and download</button><button class="btn" type="button" id="auto-cancel" hidden>Cancel</button></div>
         </form>
@@ -341,6 +350,7 @@
           <ol class="steps">
             <li>Open the <a href="https://alectrautilitiesgbportal.savagedata.com/" target="_blank" rel="noopener noreferrer">Alectra Green Button portal</a> and sign in with the <b>account name</b>, <b>account number</b> and <b>phone number</b> on your bill.</li>
             <li>Choose <b>Download My Data</b>, tick <b>Electricity Usage Data</b>, and pick a date range. The portal goes back about 2 years; a few months per file works best.</li>
+            <li>To see your bills (with the charges, HST and rebate broken down) and what they would have cost on the other plans, also download with <b>Billing Data</b> ticked. One file covering the last 12 months is enough.</li>
             <li>Download, then upload the <code>.xml</code> files here. Repeat for earlier months.</li>
           </ol>
           <p class="sub" style="margin-top:12px">Other Ontario utilities (Hydro One, Toronto Hydro, Hydro Ottawa…): look for <b>Green Button</b> or <b>Download My Data</b> in your online account and choose XML. Prices and time-of-use hours are Ontario's Regulated Price Plan.</p>
@@ -382,6 +392,81 @@
               <button class="btn danger" type="submit" data-act="account">Delete my account</button>
             </div>
           </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ ADMIN -->
+    <section class="page" id="page-admin" hidden>
+      <div class="page-head"><div><h1>Admin</h1><p class="sub" id="ad-sub">People with an account on this site</p></div></div>
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Sign-ups</h2><p class="sub" id="ad-inv-sub"></p></div>
+          <span class="badge" id="ad-inv-badge"></span>
+        </div>
+        <div id="ad-inv-open">
+          <dl class="kv">
+            <dt>Invite code</dt><dd><code id="ad-code"></code> <button class="btn small" type="button" id="ad-copy-code">Copy</button></dd>
+            <dt>Sign-up link</dt><dd><code id="ad-link"></code> <button class="btn small" type="button" id="ad-copy-link">Copy</button></dd>
+          </dl>
+        </div>
+        <form id="ad-inv-form" class="inline-form" novalidate>
+          <label class="fld">Set your own code<input name="code" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" placeholder="6–64 characters, no spaces"></label>
+          <button class="btn" type="submit">Set code</button>
+          <button class="btn primary" type="button" id="ad-inv-new">New random code</button>
+          <button class="btn danger" type="button" id="ad-inv-off">Close sign-ups</button>
+        </form>
+        <p class="form-msg" id="ad-inv-msg" role="status"></p>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Users</h2><p class="sub" id="ad-users-sub"></p></div></div>
+        <div class="table-wrap"><table id="tb-users"></table></div>
+      </div>
+      <div class="card" id="ad-user" hidden>
+        <div class="card-head">
+          <div><h2 id="ad-u-title"></h2><p class="sub" id="ad-u-sub"></p></div>
+          <button class="btn" type="button" id="ad-u-close">Close</button>
+        </div>
+        <dl class="kv" id="ad-u-kv"></dl>
+        <p class="form-msg" id="ad-u-msg" role="status"></p>
+        <div class="admin-grid">
+          <div>
+            <h3>Account</h3>
+            <div class="btn-row">
+              <button class="btn" type="button" id="ad-u-reset">Reset password</button>
+              <button class="btn" type="button" id="ad-u-admin"></button>
+              <button class="btn" type="button" id="ad-u-block"></button>
+            </div>
+            <form id="ad-u-rename" class="inline-form" novalidate>
+              <label class="fld">Username<input name="username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32"></label>
+              <button class="btn" type="submit">Rename</button>
+            </form>
+            <p class="lbl">Price plan</p>
+            <div class="seg" id="ad-u-plan"></div>
+          </div>
+          <div>
+            <h3>Automatic download from Alectra</h3>
+            <p class="sub" id="ad-u-auto"></p>
+            <div class="btn-row" id="ad-u-auto-btns">
+              <button class="btn" type="button" id="ad-u-run">Download now</button>
+              <button class="btn" type="button" id="ad-u-pause"></button>
+              <button class="btn danger" type="button" id="ad-u-clear">Remove details</button>
+            </div>
+            <form id="ad-u-alectra" novalidate>
+              <div class="auto-grid">
+                <label class="fld">Account name<input name="account_name" autocomplete="off" maxlength="100"></label>
+                <label class="fld">Account number<input name="account_number" autocomplete="off" inputmode="numeric" maxlength="14" placeholder="10 digits"></label>
+                <label class="fld">Phone number<input name="phone" autocomplete="off" inputmode="tel" maxlength="20"></label>
+              </div>
+              <button class="btn" type="submit" id="ad-u-alectra-save">Save details</button>
+              <small class="muted">Only with the person's permission. Saved encrypted; the first download is queued.</small>
+            </form>
+          </div>
+        </div>
+        <h3>Danger zone</h3>
+        <div class="btn-row">
+          <button class="btn danger" type="button" id="ad-u-deldata">Delete their data</button>
+          <button class="btn danger" type="button" id="ad-u-delete">Delete account</button>
         </div>
       </div>
     </section>

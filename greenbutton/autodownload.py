@@ -1,12 +1,13 @@
 """Automatic downloads from Alectra's Green Button portal, for any account that has it set up.
 
-Each person's portal details (account name, account number, phone) are stored
-encrypted (Fernet) in alectra_links; the key is a file on the server
+Each person's portal details (account name, account number, phone), the owner's included,
+are stored encrypted (Fernet) in alectra_links; the key is a file on the server
 (data/secret.key by default, created by `gb db init`), so a database dump alone
-doesn't reveal them.
+doesn't reveal them. They are never kept in config.toml: details found there from older
+versions are moved into the database (`gb db move-alectra`).
 
 Runs:
-  gb download --all      daily: everyone with automatic download on (plus the owner's config.toml details)
+  gb download --all      daily: everyone with automatic download on
   gb download --queued   every few minutes: only accounts that pressed "Download now"
 Each run fetches from a few days before the latest stored reading (or the last ~2 years
 the first time) and merges the new readings into that person's history.
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from . import auth, dashboards, download, parser
+from . import auth, dashboards, db, download, parser
 from .store import Store
 
 OVERLAP_DAYS = 3
@@ -85,14 +86,87 @@ def _mask(digits: str, keep: int = 4) -> str:
     return "•" * max(0, len(digits) - keep) + digits[-keep:]
 
 
-def save_link(conn, fernet: Fernet, user_id: int, details: dict, *, set_by: str) -> None:
+def save_link(conn, fernet: Fernet, user_id: int, details: dict, *, set_by: str, queue: bool = True) -> None:
+    """Save (encrypted) and switch on automatic download; queue=True also asks for a download now."""
     blob = fernet.encrypt(json.dumps(details).encode())
     with conn.cursor() as cur:
-        cur.execute("INSERT INTO alectra_links(user_id, details, enabled, set_by, consent_at, requested_at, fail_count, "
-                    "last_status, last_message) VALUES (%s,%s,1,%s,NOW(),NOW(),0,NULL,NULL) AS new "
-                    "ON DUPLICATE KEY UPDATE details=new.details, enabled=1, set_by=new.set_by, consent_at=NOW(), "
-                    "requested_at=NOW(), fail_count=0, last_status=NULL, last_message=NULL",
-                    (user_id, blob, set_by))
+        now = datetime.now()
+        cur.execute(db.upsert(conn, "alectra_links",
+                              ["user_id", "details", "enabled", "set_by", "consent_at", "requested_at", "fail_count"],
+                              ["user_id"],
+                              {"details": "NEW.details", "enabled": "1", "set_by": "NEW.set_by", "consent_at": "NEW.consent_at",
+                               "requested_at": "NEW.requested_at", "fail_count": "0", "last_status": "NULL",
+                               "last_message": "NULL"}),
+                    (user_id, blob, 1, set_by, now, now if queue else None, 0))
+
+
+def saved_identity(conn, fernet: Fernet, user_id: int) -> tuple[str, str, str] | None:
+    """(account name, account number, phone) saved for a user, or None."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT details FROM alectra_links WHERE user_id=%s", (user_id,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    try:
+        d = json.loads(fernet.decrypt(row[0]))
+    except InvalidToken:
+        raise SetupError("The saved Alectra details can't be decrypted (the server key changed). Enter them again.")
+    return d["account_name"], d["account_number"], d["phone"]
+
+
+CONFIG_KEYS = ("account_name", "account_number", "phone")
+
+
+def move_config_details(conn, fernet: Fernet, cfg: dict, owner: auth.User | None,
+                        config_path: Path | None = None, log=print) -> bool:
+    """Older versions kept the owner's Alectra details under [gbportal] in config.toml. Save them
+    (encrypted) to the owner's account in the database, unless it already has details, and, given
+    config_path, delete them from the file. Returns True if details were saved."""
+    gp = cfg.get("gbportal") or {}
+    if not any(str(gp.get(k) or "").strip() for k in CONFIG_KEYS):
+        return False
+    moved = False
+    if owner is None:
+        log("config.toml has Alectra details under [gbportal], but there's no owner account to save them to "
+            "(set `owner` under [web]).")
+        return False
+    if saved_identity(conn, fernet, owner.id) is None:
+        d = clean_details(*(str(gp.get(k) or "") for k in CONFIG_KEYS))
+        save_link(conn, fernet, owner.id, d, set_by="user", queue=False)
+        log(f"Saved the Alectra details from config.toml to {owner.username}'s account in the database (encrypted).")
+        moved = True
+    if config_path is not None:
+        strip_config_details(config_path)
+        log(f"Removed account_name, account_number and phone from [gbportal] in {config_path}.")
+    else:
+        log("They're stored in the database now: delete account_name, account_number and phone from [gbportal] in "
+            "config.toml (or run `gb db move-alectra`).")
+    return moved
+
+
+def strip_config_details(path: Path) -> None:
+    """Delete the [gbportal] account_name / account_number / phone lines, leaving the rest of the file as is."""
+    lines = path.read_text().splitlines(keepends=True)
+    out, table, noted = [], None, False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and not s.startswith("[["):
+            table = s.strip("[]").strip()
+        elif s.startswith("[["):
+            table = s.strip("[]").strip()
+        if table == "gbportal" and "=" in s and s.split("=", 1)[0].strip() in CONFIG_KEYS:
+            if not noted:
+                out.append("# Alectra account details are stored encrypted in the database: set them on the web app's\n"
+                           "# Upload page or with `gb users set-alectra NAME`.\n")
+                noted = True
+            continue
+        if table == "gbportal" and s.startswith("#") and "ALECTRA_ACCOUNT_NAME" in s:
+            continue  # the old "Exactly as printed on your bill" hint
+        out.append(line)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("".join(out))
+    os.chmod(tmp, path.stat().st_mode & 0o777)
+    os.replace(tmp, path)
 
 
 def delete_link(conn, user_id: int) -> None:
@@ -119,7 +193,9 @@ def request_now(conn, user_id: int) -> None:
         cur.execute("UPDATE alectra_links SET requested_at=NOW() WHERE user_id=%s", (user_id,))
 
 
-def link_status(conn, fernet: Fernet | None, user_id: int) -> dict:
+def link_status(conn, fernet: Fernet | None, user_id: int, *, reveal: bool = False) -> dict:
+    """Status of a user's automatic download. Details are masked, except in `prefill` when reveal=True
+    (only ever for the user themselves, so the edit form can show what is saved)."""
     with conn.cursor() as cur:
         cur.execute("SELECT details, enabled, set_by, requested_at, last_run_at, last_success_at, last_status, "
                     "last_message, fail_count FROM alectra_links WHERE user_id=%s", (user_id,))
@@ -136,13 +212,15 @@ def link_status(conn, fernet: Fernet | None, user_id: int) -> dict:
         d = None
     if d:
         out.update(account_name=d["account_name"], account_number=_mask(d["account_number"]), phone=_mask(d["phone"]))
+        if reveal:
+            out["prefill"] = {k: d[k] for k in ("account_name", "account_number", "phone")}
     else:
         out["unreadable"] = True
     return out
 
 
 def _fmt(t: datetime | None) -> str | None:
-    return t.strftime("%Y-%m-%d %H:%M") if t else None
+    return db.as_dt(t).strftime("%Y-%m-%d %H:%M") if t else None
 
 
 # ------------------------------------------------------------------ running downloads
@@ -154,14 +232,14 @@ def _start_date(store: Store) -> date:
     return date.today() - timedelta(days=INITIAL_DAYS)
 
 
-def download_into(conn, user: auth.User, identity: tuple[str, str, str] | None, *, cfg: dict, data_dir: Path,
+def download_into(conn, user: auth.User, identity: tuple[str, str, str], *, cfg: dict, data_dir: Path,
                   keep_files: bool, log=print) -> int:
     """Fetch new data from the portal for one account and merge it into their history."""
     store = Store(conn, user.id)
     start = _start_date(store)
     tag = f"u{user.id}"
     out_dir = data_dir / "downloads" / ("" if keep_files else tag)
-    profile = data_dir / "browser-gbportal" / ("" if identity is None else tag)
+    profile = data_dir / "browser-gbportal" / tag
     for d in (out_dir, data_dir / "debug" / tag):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
@@ -173,9 +251,47 @@ def download_into(conn, user: auth.User, identity: tuple[str, str, str] | None, 
             readings = parser.parse_file(f)
             total += store.add(readings, f.name, kind="download")
     finally:
-        if not keep_files:  # the readings are in MySQL; don't keep other people's raw files around
+        if not keep_files:  # the readings are in the database; don't keep other people's raw files around
             shutil.rmtree(out_dir, ignore_errors=True)
     return total
+
+
+BILL_STEPS_CHECK = {"input": "#chkBillingData", "selector": "div.rz-chkbox:has(#chkBillingData)"}
+NEW_BILL_AFTER_DAYS = 25     # look for a new bill once the latest one is this old
+BILL_HISTORY_DAYS = 400      # first time: about a year of bills
+
+
+def bills_due(store: Store) -> bool:
+    end = store.latest_bill_end()
+    return end is None or time.time() - end > NEW_BILL_AFTER_DAYS * 86400
+
+
+def fetch_bills(conn, user: auth.User, identity: tuple[str, str, str], *, cfg: dict, data_dir: Path,
+                log=print) -> int:
+    """Download 'Billing Data' from the portal (the usage steps with the billing box ticked instead)."""
+    store = Store(conn, user.id)
+    end = store.latest_bill_end()
+    start = (datetime.fromtimestamp(end).date() - timedelta(days=45)) if end else date.today() - timedelta(days=BILL_HISTORY_DAYS)
+    gcfg = dict(cfg.get("gbportal", {}))
+    steps = [dict(s) for s in (gcfg.get("steps") or download.DEFAULT_GB_STEPS)]
+    for s in steps:
+        if s["action"] == "check":
+            s.update(BILL_STEPS_CHECK)
+    gcfg["steps"] = steps
+    tag = f"u{user.id}"
+    out_dir = data_dir / "downloads" / "billing" / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    n = 0
+    try:
+        files = download.gbportal_download(data_dir / "browser-gbportal" / tag, out_dir, gcfg,
+                                           start=start, end=date.today(), debug_dir=data_dir / "debug" / tag,
+                                           identity=identity, log=log)
+        for f in files or []:
+            n += store.add_bills(parser.parse_bills(f.read_bytes()), f.name, kind="download")
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)  # the bills are in the database
+    return n
 
 
 def _record(conn, user_id: int, ok: bool, message: str, *, auto_pause: bool) -> None:
@@ -187,10 +303,9 @@ def _record(conn, user_id: int, ok: bool, message: str, *, auto_pause: bool) -> 
             cur.execute("UPDATE alectra_links SET last_status='error', last_message=%s, last_run_at=NOW(), "
                         "fail_count=fail_count+1, requested_at=NULL WHERE user_id=%s", (message[:500], user_id))
             if auto_pause:
-                cur.execute("UPDATE alectra_links SET enabled=0, last_message=CONCAT(last_message, %s) "
-                            "WHERE user_id=%s AND fail_count >= %s",
-                            (f" Paused after {MAX_FAILS} failed attempts in a row; check the details and turn it back on.",
-                             user_id, MAX_FAILS))
+                cur.execute("UPDATE alectra_links SET enabled=0, last_message=%s WHERE user_id=%s AND fail_count >= %s",
+                            ((message[:380] + f" Paused after {MAX_FAILS} failed attempts in a row; check the details "
+                              "and turn it back on.")[:500], user_id, MAX_FAILS))
 
 
 def _friendly(exc: Exception) -> str:
@@ -216,6 +331,11 @@ def run(conn, cfg: dict, *, root: Path, data_dir: Path, mode: str, owner: auth.U
         return 0
     try:
         fernet = load_fernet(key_path(cfg, root)) if key_path(cfg, root).exists() else None
+        if fernet is not None:  # details left in config.toml by an older version go to the database
+            try:
+                move_config_details(conn, fernet, cfg, owner, log=log)
+            except SetupError as exc:
+                log(f"Alectra details in config.toml not moved: {exc}")
         with conn.cursor() as cur:  # a previous run that died midway (we hold the lock, so none is running now)
             cur.execute("UPDATE alectra_links SET last_status='error', last_message='The last download was interrupted.' "
                         "WHERE last_status='running'")
@@ -223,16 +343,17 @@ def run(conn, cfg: dict, *, root: Path, data_dir: Path, mode: str, owner: auth.U
             where = "enabled=1" if mode == "all" else "requested_at IS NOT NULL"
             cur.execute(f"SELECT user_id, details FROM alectra_links WHERE {where} ORDER BY user_id")
             links = cur.fetchall()
-        jobs: list[tuple[auth.User, tuple | None]] = []
-        if mode == "all" and owner and owner.id not in {uid for uid, _ in links}:
-            name, number, phone = download._gb_identity(cfg.get("gbportal", {}))
-            if name and number and phone:
-                jobs.append((owner, None))  # owner: details from config.toml, as before
+        jobs: list[tuple[auth.User, tuple]] = []
         if links and fernet is None:
             log("No encryption key file; can't read saved Alectra details. Run `gb db init`.")
             links = []
         for uid, blob in links:
             u = auth.get_user(conn, user_id=uid)
+            if u is None or u.blocked:
+                if mode == "queued":
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE alectra_links SET requested_at=NULL WHERE user_id=%s", (uid,))
+                continue
             try:
                 d = json.loads(fernet.decrypt(blob))
             except InvalidToken:
@@ -246,22 +367,28 @@ def run(conn, cfg: dict, *, root: Path, data_dir: Path, mode: str, owner: auth.U
             if i:
                 time.sleep(PAUSE_BETWEEN_USERS)
             log(f"== {u.username}")
-            if identity is not None:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE alectra_links SET last_status='running' WHERE user_id=%s", (u.id,))
-            try:
-                n = download_into(conn, u, identity, cfg=cfg, data_dir=data_dir, keep_files=identity is None, log=log)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE alectra_links SET last_status='running' WHERE user_id=%s", (u.id,))
+            try:  # the owner's raw files are kept in data/downloads; everyone else's are deleted after import
+                n = download_into(conn, u, identity, cfg=cfg, data_dir=data_dir,
+                                  keep_files=owner is not None and u.id == owner.id, log=log)
                 msg = f"Downloaded {n:,} readings." if n else "No new readings."
+                if bills_due(Store(conn, u.id)):
+                    try:
+                        nb = fetch_bills(conn, u, identity, cfg=cfg, data_dir=data_dir, log=log)
+                        n += nb
+                        if nb:
+                            msg += f" {nb} bill{'s' if nb != 1 else ''} updated."
+                    except Exception as exc:  # noqa: BLE001 - usage still counts if billing fails
+                        log(f"   bills not downloaded: {exc}")
                 log(f"   {msg}")
-                if identity is not None:
-                    _record(conn, u.id, True, msg, auto_pause=False)
+                _record(conn, u.id, True, msg, auto_pause=False)
                 if rebuild and n:
                     rebuild(u)
             except Exception as exc:  # noqa: BLE001 - one person's failure mustn't stop the others
                 failures += 1
                 log(f"   failed: {exc}")
-                if identity is not None:
-                    _record(conn, u.id, False, _friendly(exc), auto_pause=mode == "all")
+                _record(conn, u.id, False, _friendly(exc), auto_pause=mode == "all")
         if not jobs:
             log("Nothing to download." if mode == "all" else "No downloads waiting.")
         return failures

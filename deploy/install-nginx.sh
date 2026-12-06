@@ -28,11 +28,15 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -z "$DOMAIN" || "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "Invalid domain: $DOMAIN"; exit 1; }
 
-# 1. MySQL tables (as the app user, who owns config.toml).
+# 1. Database tables (as the app user, who owns config.toml). Run `gb setup` first on a new install.
 sudo -u "$APP_USER" "$APP_DIR/gb" db init
 
 # 2. The web app service.
-sed "s/__USER__/$APP_USER/" "$APP_DIR/deploy/greenbutton-web.service" > "$UNIT"
+# With SQLite the service must be able to write to the database folder (it is read-only otherwise).
+DB_DIR="$(sudo -u "$APP_USER" "$APP_DIR/gb" db where)"
+RW_LINE=""
+[[ -n "$DB_DIR" ]] && RW_LINE="ReadWritePaths=$DB_DIR"
+sed -e "s/__USER__/$APP_USER/" -e "s|__RW_PATHS__|$RW_LINE|" "$APP_DIR/deploy/greenbutton-web.service" > "$UNIT"
 chmod 644 "$UNIT"
 systemctl daemon-reload
 systemctl enable greenbutton-web.service >/dev/null

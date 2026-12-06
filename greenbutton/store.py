@@ -1,15 +1,17 @@
-"""Interval readings per user, in MySQL. Re-importing overlapping files is safe (upsert).
+"""Interval readings per user, in MySQL or SQLite. Re-importing overlapping files is safe (upsert).
 
 `SQLiteStore` reads the old single-user data/usage.db, for `gb db migrate-sqlite`.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
+from .db import as_dt, upsert
 from .parser import Reading
 
 BATCH = 2000
@@ -34,8 +36,9 @@ class Store:
         rows = [(self.user_id, r.direction, int(r.start.timestamp()), r.duration, r.kwh, r.cost) for r in readings]
         if not rows:
             return 0
-        sql = ("INSERT INTO readings(user_id, direction, start_utc, duration, kwh, cost) VALUES (%s,%s,%s,%s,%s,%s) "
-               "AS new ON DUPLICATE KEY UPDATE duration=new.duration, kwh=new.kwh, cost=COALESCE(new.cost, readings.cost)")
+        sql = upsert(self.db, "readings", ["user_id", "direction", "start_utc", "duration", "kwh", "cost"],
+                     ["user_id", "direction", "start_utc"],
+                     {"duration": "NEW.duration", "kwh": "NEW.kwh", "cost": "COALESCE(NEW.cost, readings.cost)"})
         self.db.begin()
         try:
             with self.db.cursor() as cur:
@@ -52,6 +55,39 @@ class Store:
             self.db.rollback()
             raise
         return len(rows)
+
+    def add_bills(self, bills: list[dict], source: str = "", *, kind: str = "import") -> int:
+        """Store bills (from parser.parse_bills); a bill for the same period replaces the old copy."""
+        if not bills:
+            return 0
+        sql = upsert(self.db, "bills", ["user_id", "period_start", "period_end", "total", "details"],
+                     ["user_id", "period_start"],
+                     {"period_end": "NEW.period_end", "total": "NEW.total", "details": "NEW.details"})
+        self.db.begin()
+        try:
+            with self.db.cursor() as cur:
+                cur.executemany(sql, [(self.user_id, b["start"], b["end"], b["total"], json.dumps(b)) for b in bills])
+                cur.execute("INSERT INTO imports(user_id, source, filename, sha256, n_readings, first_utc, last_utc) "
+                            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                            (self.user_id, kind, (Path(source).name[:240] or "(unnamed)") + " (bills)", None, 0,
+                             min(b["start"] for b in bills), max(b["end"] for b in bills)))
+                cur.execute("UPDATE users SET data_version = data_version + 1 WHERE id=%s", (self.user_id,))
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return len(bills)
+
+    def bills(self) -> list[dict]:
+        with self.db.cursor() as cur:
+            cur.execute("SELECT details FROM bills WHERE user_id=%s ORDER BY period_start", (self.user_id,))
+            return [json.loads(r[0]) for r in cur.fetchall()]
+
+    def latest_bill_end(self) -> int | None:
+        with self.db.cursor() as cur:
+            cur.execute("SELECT MAX(period_end) FROM bills WHERE user_id=%s", (self.user_id,))
+            row = cur.fetchone()
+        return row[0] if row else None
 
     def readings(self, direction: str = "delivered", start: datetime | None = None,
                  end: datetime | None = None) -> list[Reading]:
@@ -90,7 +126,7 @@ class Store:
         with self.db.cursor() as cur:
             cur.execute("SELECT MAX(imported_at) FROM imports WHERE user_id=%s", (self.user_id,))
             row = cur.fetchone()
-        return row[0].strftime("%Y-%m-%d %H:%M") if row and row[0] else None
+        return as_dt(row[0]).strftime("%Y-%m-%d %H:%M") if row and row[0] else None
 
     def imports(self, limit: int = 50) -> list[dict]:
         with self.db.cursor() as cur:
@@ -99,7 +135,7 @@ class Store:
             return [{"source": s, "filename": f, "readings": n,
                      "first": _dt(a).isoformat() if a is not None else None,
                      "last": _dt(b).isoformat() if b is not None else None,
-                     "imported_at": t.strftime("%Y-%m-%d %H:%M")} for s, f, n, a, b, t in cur.fetchall()]
+                     "imported_at": as_dt(t).strftime("%Y-%m-%d %H:%M")} for s, f, n, a, b, t in cur.fetchall()]
 
     def delete_all(self) -> int:
         self.db.begin()
@@ -107,6 +143,7 @@ class Store:
             with self.db.cursor() as cur:
                 n = cur.execute("DELETE FROM readings WHERE user_id=%s", (self.user_id,))
                 cur.execute("DELETE FROM imports WHERE user_id=%s", (self.user_id,))
+                cur.execute("DELETE FROM bills WHERE user_id=%s", (self.user_id,))
                 cur.execute("DELETE FROM reports WHERE user_id=%s", (self.user_id,))
                 cur.execute("UPDATE users SET data_version = data_version + 1 WHERE id=%s", (self.user_id,))
             self.db.commit()

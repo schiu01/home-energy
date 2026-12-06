@@ -147,6 +147,14 @@ def create_app(cfg: dict) -> Flask:
         wrapper.__name__ = fn.__name__
         return wrapper
 
+    def admin_required(fn):
+        def wrapper(u: auth.User, *a, **kw):
+            if not u.is_admin:
+                return error("Administrators only.", 403)
+            return fn(u, *a, **kw)
+        wrapper.__name__ = fn.__name__
+        return login_required(wrapper)
+
     def body() -> dict:
         return request.get_json(silent=True) or {}
 
@@ -187,6 +195,8 @@ def create_app(cfg: dict) -> Flask:
             login_ip.hit(ip)
             return error("Wrong username or password.", 401)
         login_fail.clear(key)
+        if u.blocked:
+            return error("This account has been blocked. Contact the site's administrator.", 403)
         token = auth.create_session(conn(), u.id)
         return set_session_cookie(jsonify({"user": u.public()}), token)
 
@@ -294,7 +304,8 @@ def create_app(cfg: dict) -> Flask:
             f = fernet()
         except autodownload.SetupError:
             return jsonify({"available": False})
-        return jsonify({"available": True, **autodownload.link_status(conn(), f, u.id)})
+        status = autodownload.link_status(conn(), f, u.id, reveal=True)  # the user's own details, to pre-fill
+        return jsonify({"available": True, **status})
 
     @app.post("/api/alectra")
     @login_required
@@ -364,7 +375,7 @@ def create_app(cfg: dict) -> Flask:
                 results.append({"file": name, "error": f"Larger than {MAX_FILE_MB} MB."})
                 continue
             try:
-                readings = parse_upload(data)
+                readings, bills = parse_upload(data)
             except parser.ParseError as exc:
                 results.append({"file": name, "error": str(exc)})
                 continue
@@ -373,21 +384,120 @@ def create_app(cfg: dict) -> Flask:
                 results.append({"file": name, "error": "This file couldn't be read as Green Button data."})
                 continue
             usable = [r for r in readings if r.direction in ("delivered", "received", "net")]
-            if not usable:
-                results.append({"file": name, "error": "No electricity interval readings found in this file."})
+            if not usable and not bills:
+                results.append({"file": name, "error": "No electricity readings or bills found in this file."})
                 continue
-            n = st.add(usable, name, kind="upload", sha256=hashlib.sha256(data).hexdigest())
-            total += n
-            starts = [r.start for r in usable]
-            results.append({"file": name, "readings": n,
-                            "first": parser.to_local(min(starts)).strftime("%Y-%m-%d"),
-                            "last": parser.to_local(max(starts)).strftime("%Y-%m-%d")})
+            res = {"file": name, "readings": 0, "bills": 0}
+            if usable:
+                res["readings"] = st.add(usable, name, kind="upload", sha256=hashlib.sha256(data).hexdigest())
+                starts = [r.start for r in usable]
+                res.update(first=parser.to_local(min(starts)).strftime("%Y-%m-%d"),
+                           last=parser.to_local(max(starts)).strftime("%Y-%m-%d"))
+            if bills:
+                res["bills"] = st.add_bills(bills, name, kind="upload")
+                res.setdefault("first", parser.to_local(parser.datetime.fromtimestamp(min(b["start"] for b in bills), parser.timezone.utc)).strftime("%Y-%m-%d"))
+                res.setdefault("last", parser.to_local(parser.datetime.fromtimestamp(max(b["end"] for b in bills), parser.timezone.utc)).strftime("%Y-%m-%d"))
+            total += res["readings"] + res["bills"]
+            results.append(res)
         return jsonify({"results": results, "imported": total}), (200 if total or not results else 400)
+
+    # -------------------------------------------------------------- admin
+    def _local_date(ts: int | None) -> str | None:
+        return parser.to_local(parser.datetime.fromtimestamp(ts, parser.timezone.utc)).strftime("%Y-%m-%d") \
+            if ts is not None else None
+
+    def _stamp(t) -> str | None:
+        return db.as_dt(t).strftime("%Y-%m-%d %H:%M") if t else None
+
+    @app.get("/api/admin")
+    @admin_required
+    def api_admin(u: auth.User):
+        c = conn()
+        try:
+            f = fernet()
+        except autodownload.SetupError:
+            f = None
+        users = []
+        for r in auth.list_users(c):
+            link = autodownload.link_status(c, f, r["id"]) if f else {"configured": False}
+            link.pop("prefill", None)
+            users.append({
+                "id": r["id"], "username": r["username"], "is_admin": r["is_admin"], "blocked": r["blocked"],
+                "must_change_password": r["must_change_password"], "current_plan": r["current_plan"],
+                "created_at": _stamp(r["created_at"]), "last_login_at": _stamp(r["last_login_at"]),
+                "hours": r["hours"], "data_from": _local_date(r["first_reading"]),
+                "data_to": _local_date(r["last_reading"]), "bills": r["bills"], "auto": link,
+                "is_you": r["id"] == u.id})
+        return jsonify({"users": users, "invite_code": db.get_setting(c, "invite_code"), "alectra": f is not None})
+
+    @app.post("/api/admin/invite")
+    @admin_required
+    def api_admin_invite(u: auth.User):
+        b, c = body(), conn()
+        action = b.get("action")
+        if action == "off":
+            with c.cursor() as cur:
+                cur.execute("DELETE FROM settings WHERE name='invite_code'")
+        elif action in ("new", "set"):
+            code = auth.new_invite_code() if action == "new" else str(b.get("code", "")).strip()
+            if not (6 <= len(code) <= 64) or any(ch.isspace() for ch in code):
+                return error("Use an invite code of 6–64 characters, without spaces.")
+            db.set_setting(c, "invite_code", code)
+        else:
+            return error("Unknown action.")
+        app.logger.info("invite code %s by %s", "closed" if action == "off" else "changed", u.username)
+        return jsonify({"ok": True, "invite_code": db.get_setting(c, "invite_code")})
+
+    @app.post("/api/admin/users/<int:uid>")
+    @admin_required
+    def api_admin_user(u: auth.User, uid: int):
+        b, c = body(), conn()
+        target = auth.get_user(c, user_id=uid)
+        if not target:
+            return error("No such user.", 404)
+        action = str(b.get("action", ""))
+        if target.id == u.id and action in ("block", "remove-admin", "delete"):
+            return error("You can't do that to your own account here.")
+        out: dict = {"ok": True}
+        try:
+            if action == "reset-password":
+                out["password"] = auth.generate_password()
+                auth.set_password(c, uid, out["password"], must_change=True)
+            elif action in ("block", "unblock"):
+                auth.set_blocked(c, uid, action == "block")
+            elif action in ("make-admin", "remove-admin"):
+                auth.set_admin(c, uid, action == "make-admin")
+            elif action == "rename":
+                out["username"] = auth.rename_user(c, uid, str(b.get("username", "")))
+            elif action == "plan":
+                auth.set_plan(c, uid, str(b.get("plan", "")))
+            elif action == "alectra-set":
+                d = autodownload.clean_details(str(b.get("account_name", "")), str(b.get("account_number", "")),
+                                               str(b.get("phone", "")))
+                autodownload.save_link(c, fernet(), uid, d, set_by="admin")
+            elif action in ("alectra-pause", "alectra-resume"):
+                autodownload.set_enabled(c, uid, action == "alectra-resume")
+            elif action == "alectra-run":
+                autodownload.request_now(c, uid)
+            elif action == "alectra-clear":
+                autodownload.delete_link(c, uid)
+            elif action == "delete-data":
+                out["deleted"] = Store(c, uid).delete_all()
+            elif action == "delete":
+                if str(b.get("confirm", "")) != target.username:
+                    return error("Type the username to confirm.")
+                auth.delete_user(c, uid)
+            else:
+                return error("Unknown action.")
+        except (auth.AuthError, autodownload.SetupError) as exc:
+            return error(str(exc))
+        app.logger.info("admin %s: %s on %s", u.username, action, target.username)
+        return jsonify(out)
 
     return app
 
 
-def parse_upload(data: bytes) -> list:
+def parse_upload(data: bytes) -> tuple[list, list]:
     """Parse an uploaded Green Button XML file. DTDs are refused (no entity expansion tricks)."""
     head = data.lstrip(b"\xef\xbb\xbf \t\r\n")
     if not head.startswith(b"<"):
@@ -395,7 +505,7 @@ def parse_upload(data: bytes) -> list:
     if b"<!DOCTYPE" in data[:4096].upper() or b"<!ENTITY" in data.upper():
         raise parser.ParseError("XML files with a DOCTYPE aren't accepted.")
     try:
-        return parser.parse_espi_xml(data)
+        return parser.parse_green_button(data)
     except parser.ParseError:
         raise
     except Exception as exc:  # ElementTree errors

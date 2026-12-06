@@ -11,10 +11,8 @@ method = "gbportal"
 
 [gbportal]
 url = "https://alectrautilitiesgbportal.savagedata.com/"
-# Exactly as printed on your bill. Or use ALECTRA_ACCOUNT_NAME / ALECTRA_ACCOUNT_NUMBER / ALECTRA_PHONE.
-account_name = ""
-account_number = ""        # 10 digits
-phone = ""                 # your preferred phone number on file, any format
+# Account name, number and phone are not set here: each account's details are stored encrypted
+# in the database. Add them on the web app's Upload page or with `gb users set-alectra NAME`.
 # chunk_days = 92          # long ranges are fetched in pieces of this many days
 # Click path after sign-in (same step format as [portal] steps below). The built-in steps
 # match the portal as of Dec 2026; if Alectra changes it, run `gb inspect` and adjust.
@@ -76,8 +74,14 @@ initial_days = 790
 # tiered = { tier1 = 0.112, tier2 = 0.132 }
 # oer = 0.157                     # Ontario Electricity Rebate (fraction of the pre-HST bill)
 
-# MySQL database: all accounts, readings and cached dashboards. Create the tables with `gb db init`.
-# GB_MYSQL_PASSWORD in the environment overrides the password.
+# Where accounts, readings and cached dashboards are kept. `gb setup` asks and fills this in.
+#   backend = "sqlite": one file on this server, nothing else to install (default)
+#   backend = "mysql":  an existing MySQL/MariaDB server, settings in [mysql] below
+[database]
+backend = "sqlite"
+path = "data/home-energy.db"
+
+# Only used with backend = "mysql". GB_MYSQL_PASSWORD in the environment overrides the password.
 [mysql]
 host = "127.0.0.1"
 port = 3306

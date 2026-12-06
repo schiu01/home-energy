@@ -1,4 +1,4 @@
-"""Build each user's dashboard payload (what the web app draws) and cache it in MySQL.
+"""Build each user's dashboard payload (what the web app draws) and cache it in the database.
 
 The payload is rebuilt only when the user's data changes (users.data_version),
 the prices change, or the analysis code changes.
@@ -12,12 +12,13 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from . import analytics, auth, webdata
+from . import analytics, auth, billing, db, webdata
 from .rates import RateBook
 from .store import Store
 
 _CODE = hashlib.sha256(b"".join(
-    (Path(__file__).parent / f).read_bytes() for f in ("analytics.py", "webdata.py", "rates.py", "parser.py"))).hexdigest()[:12]
+    (Path(__file__).parent / f).read_bytes()
+    for f in ("analytics.py", "webdata.py", "rates.py", "parser.py", "billing.py"))).hexdigest()[:12]
 MIN_HOURS = 48  # less than two days isn't worth analysing
 
 
@@ -44,6 +45,7 @@ def build(conn, user: auth.User, rates: RateBook) -> dict:
     if len(delivered) < MIN_HOURS:
         raise NotEnoughData(f"{len(delivered)} hourly readings stored; at least {MIN_HOURS} are needed.")
     a = analytics.analyze(delivered, rates, received)
+    a["billing"] = billing.summarize(store.bills(), delivered, rates)
     payload = webdata.build(a, delivered, rates, current_plan=user.current_plan, last_import=store.last_import())
     payload["user"] = user.username
     return payload
@@ -61,7 +63,7 @@ def get(conn, user: auth.User, rates: RateBook, *, force: bool = False) -> bytes
     payload = build(conn, user, rates)
     blob = gzip.compress(json.dumps(payload, separators=(",", ":")).encode(), compresslevel=6)
     with conn.cursor() as cur:
-        cur.execute("INSERT INTO reports(user_id, fingerprint, payload, built_at) VALUES (%s,%s,%s,%s) AS new "
-                    "ON DUPLICATE KEY UPDATE fingerprint=new.fingerprint, payload=new.payload, built_at=new.built_at",
+        cur.execute(db.upsert(conn, "reports", ["user_id", "fingerprint", "payload", "built_at"], ["user_id"],
+                              {"fingerprint": "NEW.fingerprint", "payload": "NEW.payload", "built_at": "NEW.built_at"}),
                     (user.id, fp, blob, datetime.now()))
     return blob

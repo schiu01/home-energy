@@ -13,6 +13,8 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from .db import as_dt
+
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 15, 8, 1
 SESSION_DAYS = 30
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
@@ -33,6 +35,7 @@ class User:
     must_change_password: bool
     current_plan: str
     data_version: int
+    blocked: bool = False
 
     def public(self) -> dict:
         return {"username": self.username, "is_admin": self.is_admin,
@@ -100,13 +103,13 @@ def generate_password() -> str:
 
 # ------------------------------------------------------------------ users
 
-_USER_COLS = "id, username, is_admin, must_change_password, current_plan, data_version"
+_USER_COLS = "id, username, is_admin, must_change_password, current_plan, data_version, blocked"
 
 
 def _user(row) -> User | None:
     if not row:
         return None
-    return User(row[0], row[1], bool(row[2]), bool(row[3]), row[4], row[5])
+    return User(row[0], row[1], bool(row[2]), bool(row[3]), row[4], row[5], bool(row[6]))
 
 
 def get_user(conn, *, user_id: int | None = None, username: str | None = None) -> User | None:
@@ -122,9 +125,14 @@ def list_users(conn) -> list[dict]:
     with conn.cursor() as cur:
         cur.execute("SELECT u.id, u.username, u.is_admin, u.created_at, u.last_login_at, "
                     "(SELECT COUNT(*) FROM readings r WHERE r.user_id=u.id AND r.direction='delivered'), "
-                    "(SELECT MAX(start_utc) FROM readings r WHERE r.user_id=u.id) FROM users u ORDER BY u.id")
+                    "(SELECT MAX(start_utc) FROM readings r WHERE r.user_id=u.id), "
+                    "(SELECT MIN(start_utc) FROM readings r WHERE r.user_id=u.id), "
+                    "(SELECT COUNT(*) FROM bills b WHERE b.user_id=u.id), "
+                    "u.blocked, u.must_change_password, u.current_plan FROM users u ORDER BY u.id")
         return [{"id": i, "username": n, "is_admin": bool(a), "created_at": c, "last_login_at": l,
-                 "hours": h, "last_reading": t} for i, n, a, c, l, h, t in cur.fetchall()]
+                 "hours": h, "last_reading": t, "first_reading": f, "bills": nb, "blocked": bool(bl),
+                 "must_change_password": bool(mc), "current_plan": pl}
+                for i, n, a, c, l, h, t, f, nb, bl, mc, pl in cur.fetchall()]
 
 
 def create_user(conn, username: str, password: str, *, is_admin: bool = False,
@@ -150,6 +158,9 @@ def authenticate(conn, username: str, password: str) -> User | None:
         return None
     if not verify_password(password or "", row[1]):
         return None
+    u = get_user(conn, user_id=row[0])
+    if u.blocked:  # right password, but the account is blocked: the caller says so
+        return u
     with conn.cursor() as cur:
         cur.execute("UPDATE users SET last_login_at=NOW() WHERE id=%s", (row[0],))
     return get_user(conn, user_id=row[0])
@@ -180,6 +191,25 @@ def set_admin(conn, user_id: int, is_admin: bool) -> None:
         cur.execute("UPDATE users SET is_admin=%s WHERE id=%s", (int(is_admin), user_id))
 
 
+def set_blocked(conn, user_id: int, blocked: bool) -> None:
+    """A blocked account can't log in (its sessions end now) and isn't downloaded for. Its data stays."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE users SET blocked=%s WHERE id=%s", (int(blocked), user_id))
+        if blocked:
+            cur.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
+
+
+def rename_user(conn, user_id: int, new_name: str) -> str:
+    name = check_username(new_name)
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username=%s", (name,))
+        row = cur.fetchone()
+        if row and row[0] != user_id:
+            raise AuthError("That username is taken.")
+        cur.execute("UPDATE users SET username=%s WHERE id=%s", (name, user_id))
+    return name
+
+
 def delete_user(conn, user_id: int) -> None:
     with conn.cursor() as cur:  # readings, imports, sessions and reports go with it (ON DELETE CASCADE)
         cur.execute("DELETE FROM users WHERE id=%s", (user_id,))
@@ -190,7 +220,7 @@ def owner(conn, configured: str | None = None) -> User | None:
     if configured:
         return get_user(conn, username=configured)
     with conn.cursor() as cur:
-        cur.execute(f"SELECT {_USER_COLS} FROM users WHERE is_admin=1 ORDER BY id")
+        cur.execute(f"SELECT {_USER_COLS} FROM users WHERE is_admin=1 AND blocked=0 ORDER BY id")
         rows = cur.fetchall()
     return _user(rows[0]) if len(rows) == 1 else None
 
@@ -219,10 +249,11 @@ def session_user(conn, token: str | None) -> User | None:
         row = cur.fetchone()
         if not row:
             return None
-        if row[1] < datetime.now() - timedelta(hours=1):  # sliding expiry, refreshed at most hourly
+        if as_dt(row[1]) < datetime.now() - timedelta(hours=1):  # sliding expiry, refreshed at most hourly
             cur.execute("UPDATE sessions SET last_seen_at=NOW(), expires_at=%s WHERE token_hash=%s",
                         (datetime.now() + timedelta(days=SESSION_DAYS), th))
-    return get_user(conn, user_id=row[0])
+    u = get_user(conn, user_id=row[0])
+    return None if u is None or u.blocked else u
 
 
 def end_session(conn, token: str | None) -> None:

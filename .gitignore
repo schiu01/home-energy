@@ -8,6 +8,8 @@ config.toml
 data/
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 report.html
 

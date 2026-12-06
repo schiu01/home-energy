@@ -276,6 +276,7 @@ function renderOverview() {
   $("tiles").innerHTML = tiles.map(([l, v, n]) => `<div class="tile"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${esc(n)}</div></div>`).join("");
   $("insights").innerHTML = A.insights.map(t => `<li>${esc(t)}</li>`).join("");
   renderProjection();
+  renderBills();
 
   // daily
   const ranges = [["30", "30 days"], ["90", "90 days"], ["365", "1 year"], ["0", "All"]].filter(([n]) => +n === 0 || +n < A.daily.length);
@@ -315,6 +316,74 @@ function renderOverview() {
   $("tb-top").innerHTML = `<thead><tr><th>Day</th><th>kWh</th></tr></thead><tbody>` +
     A.top_days.map(d => `<tr><td>${d.dow} ${dlabel(d.date)}</td><td>${fmt(d.kwh)}</td></tr>`).join("") + "</tbody>";
 }
+// Last 3 bills (actual, from Green Button billing data) or, without bills, the last 3 full months (estimates).
+const dshort = s => { const [y, m, d] = s.split("-"); return `${MONTHS[+m - 1]} ${+d}`; };
+function renderBills() {
+  const B = A.billing, grid = $("bl-grid");
+  $("bl-basis").hidden = !!B;
+  if (B && B.bills.length) {
+    const bills = B.bills.slice(-3).reverse();
+    $("bl-title").textContent = bills.length > 1 ? `Your last ${bills.length} bills` : "Your last bill";
+    $("bl-sub").textContent = "Electricity charges from your utility's billing data, with what the same usage would have cost on the other plans";
+    grid.innerHTML = bills.map(b => {
+      const elec = b.lines.filter(l => l.kind === "electricity");
+      const rows = [
+        [`Electricity (${planName(b.plan)})`, money(b.electricity)],
+        ...elec.map(l => [`${esc(l.label)}${l.dates ? ` <span class="muted">(${dshort(l.dates[0])}–${dshort(l.dates[1])})</span>` : ""}` +
+          `${l.kwh ? ` · ${fmt(l.kwh, 0)} kWh × ${cents(l.rate)}` : ""}`, money(l.amount), "sub"]),
+        ...b.lines.filter(l => !["electricity", "hst", "oer"].includes(l.kind)).map(l => [esc(l.label), money(l.amount)]),
+        [`HST (${fmt(b.hst_rate * 100, 0)}%)`, money(b.hst)],
+        [b.split_prices ? "Ontario Electricity Rebate" : `Ontario Electricity Rebate (${fmt(b.oer_rate * 100, 1)}%)`, "−" + money(b.oer)],
+        ["Total electricity", money(b.total), "total"],
+      ];
+      let alt = "";
+      if (b.plans) {
+        const best = PLANS.reduce((x, y) => b.plans[y.id].total < b.plans[x.id].total ? y : x).id;
+        alt = `<h3>Same usage on each plan</h3><table class="alt"><tbody>` + PLANS.map(p => {
+          const v = b.plans[p.id], mine = p.id === b.plan;
+          return `<tr><td>${sw(css(p.color))}<span class="${mine ? "cur" : ""}">${p.name}</span>${mine ? ' <span class="muted">(billed)</span>' : ""}${p.id === best ? ' <span class="badge best">✓ Cheapest</span>' : ""}</td>` +
+            `<td class="d">${money(v.total)}</td><td class="d">${mine ? "" : deltaSpan(v.vs_actual)}</td></tr>`;
+        }).join("") + "</tbody></table>";
+      } else {
+        alt = `<p class="due">Not enough hourly data for this billing period to compare plans.</p>`;
+      }
+      const due = b.other_on_bill != null
+        ? `<p class="due">Amount due on the bill: <b>${money(b.amount_due)}</b>, including ${money(b.other_on_bill)} of other charges (for example water/wastewater or a previous balance).</p>` : "";
+      return `<div class="bill"><div class="period">${dshort(b.start)} – ${dlabel(b.end)}</div>
+        <div class="meta">${b.days} days · ${fmt(b.kwh, 0)} kWh</div>
+        <div class="big">${money(b.total)}</div>
+        <table><tbody>${rows.map(([l, v, cls]) => `<tr class="${cls || ""}"><td>${l}</td><td>${v}</td></tr>`).join("")}</tbody></table>
+        ${due}${alt}</div>`;
+    }).join("");
+    const withPlans = B.bills.filter(b => b.plans);
+    if (withPlans.length) {
+      const tot = id => sum(withPlans.map(b => b.plans[id].total)), base = tot(B.plan);
+      const others = PLANS.filter(p => p.id !== B.plan).map(p => `${p.name} ${money(tot(p.id))} (${signedMoney(tot(p.id) - base)})`);
+      const errs = withPlans.map(b => Math.abs(b.estimate_error_pct || 0));
+      $("bl-note").textContent = `Over your last ${withPlans.length} bills you paid ${money(base)} for electricity on ${planName(B.plan)}; ` +
+        `the same usage would have cost ${others.join(" or ")}. Alternatives keep the billed delivery and regulatory charges and recalculate HST and the rebate; ` +
+        `the electricity part is priced hour by hour (our estimate of your billed electricity charge was within ${fmt(Math.max(...errs), 1)}% on every bill).`;
+    } else $("bl-note").textContent = "";
+    return;
+  }
+  // No bills: last 3 full calendar months, estimated
+  seg($("bl-basis"), [["commodity", "Electricity charge"], ["bill", "Bill impact (HST, OER)"]], state.basis, v => { state.basis = v; save(); rerender(); });
+  const P = price(DAYS), months = P.months.filter(m => m.days >= m.dim).slice(-3).reverse();
+  $("bl-title").textContent = "Your last 3 months";
+  $("bl-sub").textContent = "Estimated from your hourly usage and the Ontario prices in effect";
+  const cur = state.current;
+  grid.innerHTML = months.map(m => {
+    const best = PLANS.reduce((x, y) => m[y.id] < m[x.id] ? y : x).id;
+    return `<div class="bill"><div class="period">${mlabel(m.key)}</div><div class="meta">${m.days} days · ${fmt(m.kwh, 0)} kWh</div>
+      <div class="big">${money(m[cur])}</div><div class="meta">${planName(cur)}, ${state.basis === "bill" ? "with HST and the rebate" : "electricity charge"}</div>
+      <h3>Same usage on each plan</h3><table class="alt"><tbody>` + PLANS.map(p => `<tr><td>${sw(css(p.color))}<span class="${p.id === cur ? "cur" : ""}">${p.name}</span>` +
+        `${p.id === best ? ' <span class="badge best">✓ Cheapest</span>' : ""}</td><td class="d">${money(m[p.id])}</td><td class="d">${p.id === cur ? "" : deltaSpan(m[p.id] - m[cur])}</td></tr>`).join("") +
+      "</tbody></table></div>";
+  }).join("") || `<p class="muted">Not enough data for a full month yet.</p>`;
+  $("bl-note").textContent = (SERVER ? "To see your actual bills with delivery, regulatory, HST and rebate lines, upload a Green Button file with “Billing Data” ticked, or turn on automatic download. " : "") +
+    "Delivery and regulatory charges are the same on every plan, so they're left out of these estimates.";
+}
+
 // Month in progress: actual days so far plus a forecast for the rest (computed in analytics.py).
 function renderProjection() {
   const P = A.projection, show = !!P;
@@ -917,7 +986,8 @@ async function enterApp() {
 async function loadData() {
   const d = await api("api/data");
   EMPTY = !!d.empty;
-  document.querySelectorAll(".tabs a").forEach(a => a.hidden = EMPTY && !a.hasAttribute("data-server"));
+  document.querySelectorAll(".tabs a").forEach(a => a.hidden = (EMPTY && !a.hasAttribute("data-server")) ||
+    (a.hasAttribute("data-admin") && !ME.is_admin));
   $("tabs").hidden = false;
   if (EMPTY) { D = A = null; $("brand-sub").textContent = "Green Button"; $("foot").textContent = ""; return; }
   start(d);
@@ -985,6 +1055,13 @@ function bindUpload() {
 
 // ---- automatic download from Alectra (Upload page)
 let AUTO = null, autoTimer = null, autoEditing = false;
+// Fill empty fields of the set-up form with the details already on file (the user's own saved
+// details), so they can check they're right.
+function prefillAuto() {
+  const f = $("auto-form"), p = AUTO && AUTO.prefill;
+  if (!p) return;
+  for (const k of ["account_name", "account_number", "phone"]) if (p[k] && !f[k].value) f[k].value = p[k];
+}
 async function renderAuto() {
   clearTimeout(autoTimer);
   try { AUTO = await api("api/alectra"); } catch { return; }
@@ -999,6 +1076,7 @@ async function renderAuto() {
   badge.hidden = !AUTO.configured;
   badge.className = "badge " + (AUTO.configured && AUTO.enabled && AUTO.last_status !== "error" ? "on" : AUTO.last_status === "error" ? "warn" : "");
   badge.textContent = !AUTO.configured ? "" : pending ? "Downloading soon" : !AUTO.enabled ? "Paused" : AUTO.last_status === "error" ? "Needs attention" : "On";
+  if (setup) prefillAuto();
   $("auto-sub").textContent = setup
     ? "Enter the details from your Alectra bill and new usage is added to your history every day, with no files to handle. They're stored encrypted on this server."
     : "New usage is fetched every morning and added to your history.";
@@ -1043,7 +1121,12 @@ function bindAuto() {
     } catch (e) { msg("auto-msg", e.message); }
   };
   $("auto-cancel").onclick = () => { autoEditing = false; $("auto-form").reset(); msg("auto-msg", ""); renderAuto(); };
-  $("auto-edit").onclick = () => { autoEditing = true; msg("auto-run-msg", ""); renderAuto(); };
+  $("auto-edit").onclick = () => {
+    autoEditing = true; msg("auto-run-msg", "");
+    const f = $("auto-form");
+    f.reset(); prefillAuto();
+    renderAuto().then(() => f.account_name.focus());
+  };
   $("auto-run").onclick = async () => {
     try { await api("api/alectra/run", {method: "POST"}); msg("auto-run-msg", "Queued. It usually starts within 10 minutes; this page updates when it's done.", "ok"); renderAuto(); }
     catch (e) { msg("auto-run-msg", e.message); }
@@ -1094,16 +1177,144 @@ function bindAccount() {
   };
 }
 
+// ---- admin page (administrators only; the server checks too)
+let ADM = null, admSel = null;
+const PLAN_NAME = {tou: "Time-of-Use", ulo: "Ultra-Low Overnight", tiered: "Tiered"};
+const signupLink = () => location.origin + location.pathname;
+function autoText(x) {
+  const a = x.auto || {};
+  if (!a.configured) return "–";
+  if (a.unreadable) return "Details unreadable";
+  if (a.requested_at || a.last_status === "running") return "Downloading soon";
+  if (!a.enabled) return "Paused";
+  return a.last_status === "error" ? "Needs attention" : "On";
+}
+async function renderAdmin() {
+  try { ADM = await api("api/admin"); } catch (e) { $("ad-users-sub").textContent = e.message; return; }
+  // sign-ups
+  const code = ADM.invite_code;
+  $("ad-inv-badge").textContent = code ? "Open" : "Closed";
+  $("ad-inv-badge").className = "badge " + (code ? "on" : "");
+  $("ad-inv-sub").textContent = code
+    ? "Anyone with the invite code can create an account. Share the link and the code; change the code to stop new sign-ups with the old one."
+    : "Nobody can create an account. Create an invite code to open sign-ups.";
+  $("ad-inv-open").hidden = !code;
+  $("ad-code").textContent = code || ""; $("ad-link").textContent = signupLink();
+  $("ad-inv-off").hidden = !code;
+  // users
+  const us = ADM.users, nb = us.filter(x => x.blocked).length;
+  $("ad-users-sub").textContent = `${us.length} account${us.length === 1 ? "" : "s"}` + (nb ? ` · ${nb} blocked` : "") +
+    " · select a user to manage them";
+  $("tb-users").innerHTML = `<thead><tr><th>User</th><th>Signed up</th><th>Last login</th><th class="num">Hours of data</th><th>Data to</th><th class="num">Bills</th><th>Auto download</th><th></th></tr></thead><tbody>` +
+    us.map(x => `<tr data-id="${x.id}"${x.id === admSel ? ' class="sel"' : ""}><td><b>${esc(x.username)}</b><span class="tags">${tags(x)}</span></td>
+      <td>${esc(x.created_at || "–")}</td><td>${esc(x.last_login_at || "Never")}</td>
+      <td class="num">${x.hours.toLocaleString()}</td><td>${esc(x.data_to || "–")}</td><td class="num">${x.bills || "–"}</td>
+      <td>${esc(autoText(x))}</td><td><button class="btn small" type="button" data-manage="${x.id}">Manage</button></td></tr>`).join("") + "</tbody>";
+  $("tb-users").querySelectorAll("[data-manage]").forEach(b => b.onclick = () => { admSel = +b.dataset.manage; renderAdmin().then(() => $("ad-user").scrollIntoView({behavior: "smooth", block: "start"})); });
+  renderAdminUser();
+}
+function tags(x) {
+  return [x.is_you && '<span class="badge">you</span>', x.is_admin && '<span class="badge on">admin</span>',
+    x.blocked && '<span class="badge warn">blocked</span>', x.must_change_password && '<span class="badge">temporary password</span>'].filter(Boolean).join("");
+}
+function renderAdminUser() {
+  const x = ADM && ADM.users.find(u => u.id === admSel);
+  $("ad-user").hidden = !x;
+  if (!x) return;
+  const a = x.auto || {};
+  $("ad-u-title").innerHTML = `${esc(x.username)}<span class="tags">${tags(x)}</span>`;
+  $("ad-u-sub").textContent = x.blocked ? "Blocked: can't log in, and automatic downloads are skipped. Their data is kept." : `Account #${x.id}`;
+  const rows = [["Signed up", x.created_at || "–"], ["Last login", x.last_login_at || "Never"],
+    ["Data", x.hours ? `${x.hours.toLocaleString()} hours, ${x.data_from} to ${x.data_to}` : "None yet"],
+    ["Bills", x.bills ? `${x.bills} stored` : "None"], ["Price plan", PLAN_NAME[x.current_plan] || x.current_plan]];
+  $("ad-u-kv").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  const self = x.is_you;
+  $("ad-u-admin").textContent = x.is_admin ? "Remove admin" : "Make admin";
+  $("ad-u-block").textContent = x.blocked ? "Unblock" : "Block";
+  $("ad-u-block").className = "btn" + (x.blocked ? "" : " danger");
+  ["ad-u-admin", "ad-u-block", "ad-u-delete"].forEach(id => { $(id).disabled = self && !(id === "ad-u-admin" && !x.is_admin);
+    $(id).title = $(id).disabled ? "Not for your own account (use the Account page)" : ""; });
+  const rf = $("ad-u-rename"); if (document.activeElement !== rf.username) rf.username.value = x.username;
+  seg($("ad-u-plan"), PLANS.map(p => [p.id, p.name]), x.current_plan, v => admAct("plan", {plan: v}, `Price plan set to ${PLAN_NAME[v]}.`));
+  // automatic download
+  $("ad-u-auto").innerHTML = !ADM.alectra ? "Not available: the server has no encryption key."
+    : !a.configured ? "Not set up."
+    : [`${esc(autoText(x))}${a.set_by === "admin" ? " · set up by an administrator" : ""}`,
+       a.account_name ? `${esc(a.account_name)} · ${esc(a.account_number)} · phone ${esc(a.phone)}` : "",
+       `Last download: ${a.last_run_at ? esc(a.last_run_at) + (a.last_message ? ` · <span class="${a.last_status === "error" ? "err-text" : "muted"}">${esc(a.last_message)}</span>` : "") : "not yet"}`]
+      .filter(Boolean).join("<br>");
+  $("ad-u-auto-btns").hidden = !a.configured;
+  $("ad-u-pause").textContent = a.enabled ? "Pause" : "Resume";
+  $("ad-u-alectra").hidden = !ADM.alectra;
+  $("ad-u-alectra-save").textContent = a.configured ? "Replace details" : "Save details";
+}
+async function admAct(action, extra = {}, okText = "Done.") {
+  const x = ADM.users.find(u => u.id === admSel);
+  try {
+    const r = await api(`api/admin/users/${x.id}`, {method: "POST", json: {action, ...extra}});
+    if (action === "delete") { admSel = null; msg("ad-inv-msg", ""); }
+    if (action === "rename" && x.is_you) { ME.username = r.username; $("user-name").textContent = r.username; }
+    if (action === "plan" && x.is_you) { state.current = extra.plan; ME.current_plan = extra.plan; save(); }
+    await renderAdmin();
+    if (admSel) msg("ad-u-msg", typeof okText === "function" ? okText(r) : okText, "ok");
+    else msg("ad-inv-msg", typeof okText === "function" ? okText(r) : okText, "ok");
+    return r;
+  } catch (e) { msg("ad-u-msg", e.message); }
+}
+async function admInvite(action, code) {
+  try { await api("api/admin/invite", {method: "POST", json: {action, code}}); $("ad-inv-form").reset();
+    await renderAdmin(); msg("ad-inv-msg", action === "off" ? "Sign-ups are closed." : "Invite code saved. The old code no longer works.", "ok"); }
+  catch (e) { msg("ad-inv-msg", e.message); }
+}
+function bindAdmin() {
+  const copy = (id, btn) => navigator.clipboard.writeText($(id).textContent).then(() => { $(btn).textContent = "Copied"; setTimeout(() => $(btn).textContent = "Copy", 1500); }, () => {});
+  $("ad-copy-code").onclick = () => copy("ad-code", "ad-copy-code");
+  $("ad-copy-link").onclick = () => copy("ad-link", "ad-copy-link");
+  $("ad-inv-new").onclick = () => admInvite("new");
+  $("ad-inv-off").onclick = () => confirm("Close sign-ups? Existing accounts aren't affected.") && admInvite("off");
+  $("ad-inv-form").onsubmit = ev => { ev.preventDefault(); admInvite("set", ev.target.code.value.trim()); };
+  $("ad-u-close").onclick = () => { admSel = null; renderAdmin(); };
+  const who = () => ADM.users.find(u => u.id === admSel);
+  $("ad-u-reset").onclick = () => confirm(`Reset ${who().username}'s password? They'll be logged out everywhere and must choose a new one at their next login.`) &&
+    admAct("reset-password", {}, r => `Temporary password: ${r.password} — give it to them privately. It's shown only once.`);
+  $("ad-u-admin").onclick = () => { const x = who();
+    if (confirm(x.is_admin ? `Remove ${x.username}'s administrator rights?` : `Make ${x.username} an administrator? They'll be able to manage every account.`))
+      admAct(x.is_admin ? "remove-admin" : "make-admin", {}, x.is_admin ? "No longer an administrator." : "Now an administrator."); };
+  $("ad-u-block").onclick = () => { const x = who();
+    if (x.blocked) admAct("unblock", {}, "Unblocked: they can log in again.");
+    else if (confirm(`Block ${x.username}? They'll be logged out and can't log in, and automatic downloads stop. Their data is kept.`))
+      admAct("block", {}, "Blocked."); };
+  $("ad-u-rename").onsubmit = ev => { ev.preventDefault(); const n = ev.target.username.value.trim().toLowerCase();
+    if (n && n !== who().username) admAct("rename", {username: n}, r => `Renamed to ${r.username}. They log in with the new name.`); };
+  $("ad-u-run").onclick = () => admAct("alectra-run", {}, "Download queued; it starts within about 10 minutes.");
+  $("ad-u-pause").onclick = () => { const on = who().auto.enabled; admAct(on ? "alectra-pause" : "alectra-resume", {}, on ? "Paused." : "Resumed."); };
+  $("ad-u-clear").onclick = () => confirm(`Remove ${who().username}'s saved Alectra details? Their existing data stays.`) &&
+    admAct("alectra-clear", {}, "Alectra details removed.");
+  $("ad-u-alectra").onsubmit = async ev => { ev.preventDefault(); const f = ev.target;
+    if (f.account_number.value.replace(/\D/g, "").length !== 10) return msg("ad-u-msg", "The account number has 10 digits.");
+    if (f.phone.value.replace(/\D/g, "").replace(/^1(?=\d{10}$)/, "").length !== 10) return msg("ad-u-msg", "Enter a 10-digit phone number.");
+    if (await admAct("alectra-set", {account_name: f.account_name.value, account_number: f.account_number.value, phone: f.phone.value},
+      "Saved. The first download is queued.")) f.reset(); };
+  $("ad-u-deldata").onclick = () => { const x = who();
+    if (confirm(`Delete all of ${x.username}'s readings and bills? Their account stays. This can't be undone.`))
+      admAct("delete-data", {}, r => `Deleted ${r.deleted.toLocaleString()} readings and their bills.`); };
+  $("ad-u-delete").onclick = () => { const x = who();
+    const typed = prompt(`Permanently delete ${x.username} and all their data? Type the username to confirm.`);
+    if (typed === null) return;
+    if (typed.trim() !== x.username) return msg("ad-u-msg", "The username didn't match; nothing was deleted.");
+    admAct("delete", {confirm: x.username}, `Deleted ${x.username}.`); };
+}
+
 // =====================================================================  routing, theme, boot
 const PAGES = {overview: renderOverview, seasons: renderSeasons, plans: renderPlans, shift: renderShift, data: renderData,
-  upload: renderUpload, account: renderAccount};
-const SERVER_PAGES = new Set(["upload", "account"]);
+  upload: renderUpload, account: renderAccount, admin: renderAdmin};
+const SERVER_PAGES = new Set(["upload", "account", "admin"]);
 let page = "overview";
 const ready = () => SERVER ? !!ME && !ME.must_change_password && $("auth").hidden : !!D;
 function route() {
   if (!ready()) return;
   page = (location.hash || "#overview").slice(1);
-  if (!PAGES[page] || (!SERVER && SERVER_PAGES.has(page))) page = "overview";
+  if (!PAGES[page] || (!SERVER && SERVER_PAGES.has(page)) || (page === "admin" && !ME.is_admin)) page = "overview";
   if (EMPTY && !SERVER_PAGES.has(page)) page = "upload";
   document.querySelectorAll(".page").forEach(s => s.hidden = s.id !== "page-" + page);
   document.querySelectorAll(".tabs a").forEach(a => a.dataset.tab === page ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
@@ -1135,7 +1346,7 @@ async function boot() {
   SERVER = true;
   $("auth-form").onsubmit = submitAuth;
   $("auth-form").username.addEventListener("input", checkName);
-  bindUpload(); bindAccount(); bindAuto();
+  bindUpload(); bindAccount(); bindAuto(); bindAdmin();
   try {
     const me = await api("api/me");
     canSignup = !!me.signup;

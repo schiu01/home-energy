@@ -354,3 +354,110 @@ def to_local(dt: datetime) -> datetime:
 
 __all__ = ["Reading", "ParseError", "parse_file", "parse_bytes", "parse_espi_xml", "parse_csv",
            "iter_files", "to_local", "LOCAL_TZ", "timedelta"]
+
+
+# --------------------------------------------------------------------------- bills (UsageSummary)
+
+def _num(el: ET.Element | None, path: str) -> float | None:
+    x = el.find(path, NS) if el is not None else None
+    if x is None or x.text is None or not x.text.strip():
+        return None
+    try:
+        return float(x.text)
+    except ValueError:
+        return None
+
+
+def _line_kind(note: str, unit_cost: float | None) -> str:
+    n = note.lower()
+    if "hst" in n or "tax" in n:
+        return "hst"
+    if "rebate" in n:
+        return "oer"
+    if "delivery" in n:
+        return "delivery"
+    if "regulatory" in n:
+        return "regulatory"
+    if (unit_cost or 0) > 0 or re.search(r"peak|tier|ultra|overnight|electricity \(|commodity", n):
+        return "electricity"
+    return "other"
+
+
+def parse_bills(data: bytes) -> list[dict]:
+    """Bills from a Green Button 'Billing Data' file (ESPI UsageSummary), one dict per billing period.
+
+    Money lines (uom 80) carry their amount scaled by measurement/powerOfTenMultiplier; the price
+    per kWh (unitCost) is in thousandths of a dollar. Checked against Alectra bills: the TOU lines
+    times their rates, plus delivery and regulatory, equal 'Total Electricity Charges', and HST and
+    the Ontario Electricity Rebate are 13% and the OER rate of that.
+    """
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ParseError(f"not valid XML: {exc}") from exc
+    bills = []
+    for s in root.iter(f"{{{ESPI}}}UsageSummary"):
+        start = _num(s, "espi:billingPeriod/espi:start")
+        duration = _num(s, "espi:billingPeriod/espi:duration")
+        if start is None or not duration:
+            continue
+        kwh_raw = _num(s, "espi:overallConsumptionLastPeriod/espi:value")
+        kwh_mult = _num(s, "espi:overallConsumptionLastPeriod/espi:powerOfTenMultiplier") or 0
+        # Labelled Wh (uom 72), but after the multiplier Alectra's value is kWh (matches the bill's
+        # "Usage (unadjusted)" line and the hourly data).
+        kwh = round(kwh_raw * 10 ** kwh_mult, 3) if kwh_raw is not None else None
+        lines, info = [], {}
+        for d in s.findall("espi:costAdditionalDetailLastPeriod", NS):
+            note = (d.findtext("espi:note", "", NS) or "").strip()
+            mult = _num(d, "espi:measurement/espi:powerOfTenMultiplier")
+            amount = _num(d, "espi:amount")
+            value = _num(d, "espi:measurement/espi:value")
+            uom = _num(d, "espi:measurement/espi:uom")
+            unit_cost = _num(d, "espi:unitCost")
+            if amount is not None:
+                dollars = amount * 10 ** (mult if mult is not None else -2)
+                if note.lower() == "amount due":
+                    info["amount_due"] = round(dollars, 2)
+                    continue
+                rate = unit_cost / 1000 if unit_cost else None
+                kind = _line_kind(note, unit_cost)
+                ps, pd = _num(d, "espi:itemPeriod/espi:start"), _num(d, "espi:itemPeriod/espi:duration")
+                lines.append({"label": note, "kind": kind, "amount": round(dollars, 2),
+                              "rate": rate, "kwh": round(dollars / rate, 2) if rate else None,
+                              "period": [int(ps), int(ps + pd)] if ps is not None and pd else None})
+            elif value is not None:
+                key = note.lower()
+                if key == "total electricity charges":
+                    info["stated_subtotal"] = round(value * 10 ** (mult or 0), 2)
+                elif key in ("bill date", "due date") and uom == 27:
+                    info[key.replace(" ", "_")] = int(value)
+        if not lines:
+            continue
+        tot = lambda k: round(sum(l["amount"] for l in lines if l["kind"] == k), 2)  # noqa: E731
+        electricity, delivery, regulatory, other = tot("electricity"), tot("delivery"), tot("regulatory"), tot("other")
+        subtotal = round(electricity + delivery + regulatory + other, 2)
+        hst, oer = tot("hst"), tot("oer")
+        names = " ".join(l["label"].lower() for l in lines if l["kind"] == "electricity")
+        plan = "ulo" if "ultra" in names or "overnight" in names else "tiered" if "tier" in names else \
+            "tou" if "peak" in names else None
+        bills.append({
+            "start": int(start), "days": round(duration / 86400), "end": int(start + duration), "kwh": kwh,
+            "plan": plan, "lines": lines, "electricity": electricity, "delivery": delivery, "regulatory": regulatory,
+            "other": other, "subtotal": subtotal, "hst": hst, "oer": oer, "total": round(subtotal + hst - oer, 2),
+            "amount_due": info.get("amount_due"), "stated_subtotal": info.get("stated_subtotal"),
+            "bill_date": info.get("bill_date"), "due_date": info.get("due_date"),
+        })
+    return bills
+
+
+def has_bills(data: bytes) -> bool:
+    return b"UsageSummary" in data
+
+
+def parse_green_button(data: bytes) -> tuple[list[Reading], list[dict]]:
+    """Usage readings and/or bills from one ESPI XML file (Usage Data, Billing Data or both)."""
+    readings = parse_espi_xml(data) if b"IntervalBlock" in data else []
+    bills = parse_bills(data) if has_bills(data) else []
+    if not readings and not bills:
+        raise ParseError("no usage readings or bills found; download “Electricity Usage Data” or “Billing Data”")
+    return readings, bills
