@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Wrapper: runs the Green Button tool with the project's virtualenv.
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$DIR/.venv/bin/python" -m greenbutton "$@"

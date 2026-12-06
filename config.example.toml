@@ -1,0 +1,91 @@
+# Copy to config.toml and edit. Everything is optional.
+
+# Where the database, downloads, browser session and report live (relative to this folder).
+data_dir = "data"
+
+# "gbportal" = Alectra's Green Button portal: sign in with account name, account number and
+#              phone number from your bill. No password or CAPTCHA, so it suits unattended runs.
+# "portal"   = Download My Data through the My Alectra website (username/password; see `gb login`)
+# "connect"  = Green Button Connect My Data API (needs third-party registration with Alectra)
+method = "gbportal"
+
+[gbportal]
+url = "https://alectrautilitiesgbportal.savagedata.com/"
+# Exactly as printed on your bill. Or use ALECTRA_ACCOUNT_NAME / ALECTRA_ACCOUNT_NUMBER / ALECTRA_PHONE.
+account_name = ""
+account_number = ""        # 10 digits
+phone = ""                 # your preferred phone number on file, any format
+# chunk_days = 92          # long ranges are fetched in pieces of this many days
+# Click path after sign-in (same step format as [portal] steps below). The built-in steps
+# match the portal as of Dec 2026; if Alectra changes it, run `gb inspect` and adjust.
+# [[gbportal.steps]]
+# action = "download"
+# text = "^download$"
+
+
+[portal]
+url = "https://myalectra.alectrautilities.com/"
+# Days to fetch on the very first download (Alectra keeps about 26 months).
+initial_days = 790
+
+# Credentials are only used if the saved browser session (from `gb login`) has expired.
+# Prefer environment variables ALECTRA_USERNAME / ALECTRA_PASSWORD over storing them here.
+# username = ""
+# password = ""
+
+# If Alectra changes its website, override the click path here. Run
+# `gb download --show-browser` to watch it, and look in data/debug/ after a failure.
+# Actions: goto{url} click{text|selector} choose{text} select{selector,label}
+#          fill{selector,value} wait{ms} download{text|selector}
+# "text" is a case-insensitive regex matched against button/link names.
+# "optional = true" skips a step that finds nothing. "pick = 'last'" picks the last match.
+# Values may use {start} {end} (YYYY-MM-DD) or {start_mdy} {end_mdy} (MM/DD/YYYY).
+#
+# [[portal.steps]]
+# action = "click"
+# text = "usage"
+# optional = true
+# [[portal.steps]]
+# action = "click"
+# text = "green button"
+# [[portal.steps]]
+# action = "choose"
+# text = "xml"
+# optional = true
+# [[portal.steps]]
+# action = "download"
+# text = "^download$"
+
+[connect]
+# Provided by Alectra after registering at their Green Button third-party program.
+# client_id = ""
+# client_secret = ""
+# authorization_endpoint = ""
+# token_endpoint = ""
+# resource_server = ""          # e.g. https://.../DataCustodian/espi/1_1/resource
+# scope = ""
+# redirect_uri = "http://localhost:8765/callback"
+
+# Ontario RPP price overrides ($/kWh). Built-in schedules cover Nov 2024, Nov 2025 and
+# Nov 2026. Add an entry whenever the OEB announces new prices (usually Nov 1).
+# [[prices]]
+# effective = 2027-05-01
+# note = "OEB May 1 2027"
+# tou = { off_peak = 0.091, mid_peak = 0.146, on_peak = 0.189 }
+# ulo = { ultra_low = 0.037, weekend_off_peak = 0.091, mid_peak = 0.146, on_peak = 0.377 }
+# tiered = { tier1 = 0.112, tier2 = 0.132 }
+# oer = 0.157                     # Ontario Electricity Rebate (fraction of the pre-HST bill)
+
+# MySQL database: all accounts, readings and cached dashboards. Create the tables with `gb db init`.
+# GB_MYSQL_PASSWORD in the environment overrides the password.
+[mysql]
+host = "127.0.0.1"
+port = 3306
+user = "home_energy"
+password = "change-me"
+database = "homeenergy"
+
+# Web app (`gb serve`, behind nginx at /energy/).
+[web]
+# owner = "yourname"    # the account `gb download`/`gb import` fill; default: the only admin
+# login_attempts = 8    # failed logins per IP and username per 15 minutes

@@ -1,0 +1,24 @@
+[Unit]
+Description=Home Energy web app (Green Button dashboards, accounts, uploads)
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=/opt/green_button
+ExecStart=/opt/green_button/gb serve --host 127.0.0.1 --port 8740
+Restart=on-failure
+RestartSec=3
+# Hardening: the app only needs to read its code and config and talk to MySQL.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

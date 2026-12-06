@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>Home Energy</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23257de0'/%3E%3Cpath d='M18 4 8 18h7l-2 10 11-15h-7z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="viz-root">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#overview">
+        <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--s1)"/><path d="M18 4 8 18h7l-2 10 11-15h-7z" fill="#fff"/></svg>
+        <span><b>Home Energy</b><small id="brand-sub">Green Button</small></span>
+      </a>
+      <nav class="tabs" role="tablist" id="tabs" hidden>
+        <a href="#overview" data-tab="overview">Overview</a>
+        <a href="#seasons" data-tab="seasons">Seasons</a>
+        <a href="#plans" data-tab="plans">Plan what-if</a>
+        <a href="#shift" data-tab="shift">Shift what-if</a>
+        <a href="#data" data-tab="data">Data</a>
+        <a href="#upload" data-tab="upload" data-server>Upload</a>
+      </nav>
+      <a class="user-link" id="user-link" href="#account" hidden title="Your account"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 12a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zm0 2c-4.4 0-8 2.2-8 5v2h16v-2c0-2.8-3.6-5-8-5z"/></svg><span id="user-name"></span></a>
+      <button class="icon-btn" id="theme" title="Toggle light/dark" aria-label="Toggle light or dark theme">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8C12.92 3.04 12.46 3 12 3z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <div id="loading" class="empty">Loading your energy data…</div>
+
+    <!-- ============================================================ LOG IN / SIGN UP -->
+    <section class="auth" id="auth" hidden>
+      <div class="auth-card card">
+        <h1 id="auth-title">Log in</h1>
+        <p class="sub" id="auth-sub">See your home's electricity use, what it costs on each Ontario price plan, and how to pay less.</p>
+        <div class="seg auth-mode" id="auth-mode"></div>
+        <form id="auth-form" novalidate>
+          <label class="fld" data-for="login signup">Username
+            <input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required aria-describedby="name-hint">
+            <small class="name-hint" id="name-hint" aria-live="polite"></small></label>
+          <label class="fld" data-for="change">Current password
+            <input name="current" type="password" autocomplete="current-password" maxlength="256"></label>
+          <label class="fld" data-for="login signup change"><span id="pw-label">Password</span>
+            <input name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+          <label class="fld" data-for="signup change">Confirm password
+            <input name="confirm" type="password" autocomplete="new-password" maxlength="256"></label>
+          <label class="fld" data-for="signup">Invite code
+            <input name="invite" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+            <small class="muted">Ask the person who shared this site with you.</small></label>
+          <p class="form-msg" id="auth-msg" role="alert"></p>
+          <button class="btn primary" type="submit" id="auth-submit">Log in</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- ============================================================ OVERVIEW -->
+    <section class="page" id="page-overview" hidden>
+      <div class="page-head">
+        <div><h1>Overview</h1><p class="sub" id="period"></p></div>
+      </div>
+      <div class="tiles" id="tiles"></div>
+      <div class="card" id="pj-card" hidden>
+        <div class="card-head">
+          <div><h2 id="pj-title">This month so far</h2><p class="sub" id="pj-sub"></p></div>
+          <div class="seg" data-bind="basis"></div>
+        </div>
+        <div class="pj-stats" id="pj-stats"></div>
+        <div class="legend" id="pj-legend"></div>
+        <div class="chart" id="ch-proj"></div>
+        <p class="sub" id="pj-note"></p>
+      </div>
+      <div class="plan-cards" id="pj-plans" hidden></div>
+      <div class="card"><h2>Key findings</h2><ul class="insights" id="insights"></ul></div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Daily usage</h2><p class="sub">kWh per day, with a 7-day average</p></div>
+          <div class="seg" id="daily-range"></div>
+        </div>
+        <div class="legend"><span style="--c:var(--s1)">Daily kWh</span><span class="line" style="--c:var(--s2)">7-day average</span></div>
+        <div class="chart" id="ch-daily"></div>
+      </div>
+
+      <div class="card">
+        <h2>Monthly usage by Time-of-Use period</h2>
+        <p class="sub">kWh per calendar month · * partial month</p>
+        <div class="legend"><span style="--c:var(--s1)">Off-peak</span><span style="--c:var(--s2)">Mid-peak</span><span style="--c:var(--s3)">On-peak</span></div>
+        <div class="chart" id="ch-monthly"></div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2>Average day</h2><p class="sub">kWh in each hour, complete days only</p>
+          <div class="legend"><span class="line" style="--c:var(--s1)">Weekdays</span><span class="line" style="--c:var(--s2)">Weekends &amp; holidays</span></div>
+          <div class="chart" id="ch-profile"></div>
+        </div>
+        <div class="card">
+          <h2>Average by day of week</h2><p class="sub">kWh per day</p>
+          <div class="chart" id="ch-dow" style="margin-top:30px"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Hour-by-hour heatmap</h2>
+        <p class="sub">Each row is a day, each column an hour; darker means more kWh</p>
+        <div class="chart" id="ch-heat"></div>
+        <div class="legend" id="heat-legend"></div>
+      </div>
+
+      <div class="grid2">
+        <div class="card"><h2>Unusually high days</h2><p class="sub">Over 1.5× the median of the surrounding four weeks</p><div class="table-wrap"><table id="tb-unusual"></table></div></div>
+        <div class="card"><h2>Highest-use days</h2><p class="sub">Top 10 complete days</p><div class="table-wrap"><table id="tb-top"></table></div></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ SEASONS -->
+    <section class="page" id="page-seasons" hidden>
+      <div class="page-head">
+        <div><h1>Seasonal usage</h1>
+          <p class="sub">Calendar seasons: winter Dec–Feb, spring Mar–May, summer Jun–Aug, fall Sep–Nov. (Time-of-Use price seasons are different: TOU summer runs May–Oct.)</p></div>
+      </div>
+      <div class="tiles season-tiles" id="ss-tiles"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Compare a period with its season</h2>
+            <p class="sub">Each day is compared with days from the same season and of the same type (weekday or weekend/holiday). Days inside the period are left out of the baseline.</p></div>
+        </div>
+        <div class="toolbar flat">
+          <div class="field"><label>Period</label>
+            <div class="slider-row"><div class="seg" id="ss-period"></div>
+              <select id="ss-instance" class="select" aria-label="Or pick a season"></select></div></div>
+          <div class="field"><label>Compare against</label><div class="seg" id="ss-against"></div></div>
+          <div class="field"><label>Show amounts as</label><div class="seg" data-bind="basis"></div></div>
+        </div>
+      </div>
+      <div class="headline card" id="ss-headline"></div>
+      <div class="tiles" id="ss-cmp-tiles"></div>
+      <div class="card">
+        <h2>Day by day</h2>
+        <p class="sub" id="ss-daily-sub">kWh per day against the seasonal baseline for that day</p>
+        <div class="legend"><span style="--c:var(--s1)">Your usage</span><span class="line" style="--c:var(--text-secondary)">Seasonal baseline</span></div>
+        <div class="chart" id="ch-ss-daily"></div>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <h2>Average day</h2><p class="sub">kWh in each hour: this period against the baseline</p>
+          <div class="legend"><span class="line" style="--c:var(--s1)">This period</span><span class="line" style="--c:var(--text-secondary)">Baseline (dashed)</span></div>
+          <div class="chart" id="ch-ss-profile"></div>
+        </div>
+        <div class="card">
+          <h2>Where the difference comes from</h2><p class="sub">kWh per day by time of day</p>
+          <div class="table-wrap"><table id="tb-ss-blocks"></table></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Season by season</h2>
+        <p class="sub">Average kWh per day in each season · faded = partial season</p>
+        <div class="legend"><span style="--c:var(--s1)">kWh per day</span><span class="line" style="--c:var(--text-primary)">Typical for that season</span></div>
+        <div class="chart" id="ch-ss-history"></div>
+        <details><summary>Show as table</summary><div class="table-wrap"><table id="tb-ss-history"></table></div></details>
+      </div>
+      <div class="card">
+        <h2>Typical day in each season</h2>
+        <p class="sub">Average kWh in each hour, all years</p>
+        <div class="legend" id="ss-profile-legend"></div>
+        <div class="chart" id="ch-ss-norms"></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ PLAN WHAT-IF -->
+    <section class="page" id="page-plans" hidden>
+      <div class="page-head">
+        <div><h1>What if I switched price plans?</h1>
+          <p class="sub">Your actual hourly usage, priced under each Ontario Regulated Price Plan option with the rates in effect on each day.</p></div>
+      </div>
+      <div class="toolbar card">
+        <div class="field"><label>I'm currently on</label><div class="seg" id="pl-current"></div></div>
+        <div class="field"><label>Period</label><div class="seg" data-bind="range"></div></div>
+        <div class="field"><label>Show amounts as</label><div class="seg" data-bind="basis"></div></div>
+      </div>
+
+      <div class="headline card" id="pl-headline"></div>
+      <div class="plan-cards" id="pl-cards"></div>
+
+      <div class="card">
+        <h2>Monthly cost by plan</h2>
+        <p class="sub" id="pl-chart-sub"></p>
+        <div class="legend"><span style="--c:var(--s1)">Time-of-Use</span><span style="--c:var(--s2)">Ultra-Low Overnight</span><span style="--c:var(--s3)">Tiered</span></div>
+        <div class="chart" id="ch-plans"></div>
+        <details><summary>Show as table</summary><div class="table-wrap"><table id="tb-plans"></table></div></details>
+      </div>
+
+      <div class="card explainer">
+        <h2>How the plans work</h2>
+        <div class="explain-grid">
+          <div><h3>Time-of-Use</h3><p>Price depends on the time of day. Weekdays: on-peak and mid-peak during the day (the hours swap between summer and winter), off-peak 7 pm to 7 am. Weekends and holidays are off-peak all day.</p></div>
+          <div><h3>Ultra-Low Overnight</h3><p>Very cheap 11 pm to 7 am every day, but a high on-peak price from 4 pm to 9 pm on weekdays. Works best if you can run big loads, such as an EV, laundry or a hot-water tank, overnight.</p></div>
+          <div><h3>Tiered</h3><p>One price for the first 600 kWh a month in summer (1,000 kWh in winter) and a higher price above that, whatever the time of day.</p></div>
+        </div>
+        <p class="sub" id="pl-prices"></p>
+      </div>
+    </section>
+
+    <!-- ============================================================ SHIFT WHAT-IF -->
+    <section class="page" id="page-shift" hidden>
+      <div class="page-head">
+        <div><h1>What if I used electricity at different times?</h1>
+          <p class="sub">Move part of your usage from one set of hours to another. The page recalculates your costs for each plan.</p></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>1. Pick a scenario</h2><p class="sub">Start from a preset or build your own below</p></div>
+        </div>
+        <div class="chips" id="sh-presets"></div>
+      </div>
+
+      <div class="card">
+        <h2>2. Choose the hours</h2>
+        <p class="sub">Click or drag across the hours. Shaded rows show weekday prices for <span id="sh-season"></span> so you can see where the cheap hours are.</p>
+        <div class="hourgrid" id="sh-grid"></div>
+        <div class="legend" style="margin-top:10px">
+          <span style="--c:var(--from)">Move usage from</span><span style="--c:var(--to)">Move usage to</span>
+          <span class="muted">Price rows: stronger shade = pricier</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. How much?</h2>
+        <div class="toolbar flat">
+          <div class="field grow">
+            <label for="sh-amount">Amount to move: <b id="sh-amount-label"></b></label>
+            <div class="slider-row">
+              <div class="seg" id="sh-mode"></div>
+              <input type="range" id="sh-amount">
+            </div>
+          </div>
+          <div class="field"><label>On</label><div class="seg" id="sh-days"></div></div>
+          <div class="field"><label>Period</label><div class="seg" data-bind="range"></div></div>
+          <div class="field"><label>Show amounts as</label><div class="seg" data-bind="basis"></div></div>
+        </div>
+      </div>
+
+      <div class="headline card" id="sh-headline"></div>
+      <div class="plan-cards" id="sh-cards"></div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2>Your average day, before and after</h2>
+          <p class="sub">kWh per hour on the days the shift applies to</p>
+          <div class="legend"><span class="line" style="--c:var(--text-secondary)">Before (dashed)</span><span class="line" style="--c:var(--s3)">After shift</span><span style="--c:color-mix(in srgb, var(--from) 30%, transparent)">From hours</span><span style="--c:color-mix(in srgb, var(--to) 30%, transparent)">To hours</span></div>
+          <div class="chart" id="ch-shift-profile"></div>
+        </div>
+        <div class="card">
+          <h2>Monthly savings on your plan</h2>
+          <p class="sub" id="sh-monthly-sub"></p>
+          <div class="chart" id="ch-shift-monthly" style="margin-top:30px"></div>
+        </div>
+      </div>
+      <p class="footnote">Assumptions: usage is moved within the same calendar day, taken from each "from" hour in proportion to what you used then, and spread evenly across the "to" hours. Total kWh doesn't change, so Tiered costs stay the same.</p>
+    </section>
+
+    <!-- ============================================================ DATA -->
+    <section class="page" id="page-data" hidden>
+      <div class="page-head"><div><h1>Data</h1><p class="sub">What this dashboard is built from</p></div></div>
+      <div class="tiles" id="dt-tiles"></div>
+      <div class="card">
+        <h2>Downloads</h2>
+        <p class="sub">Your data as spreadsheets</p>
+        <div class="chips">
+          <button class="chip" id="dl-hourly">Hourly usage (CSV)</button>
+          <button class="chip" id="dl-daily">Daily totals (CSV)</button>
+          <button class="chip" id="dl-monthly">Monthly costs by plan (CSV)</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Price schedules</h2>
+        <p class="sub">Ontario Energy Board Regulated Price Plan, ¢/kWh. Each applies from its date until the next. Update them in config.toml when the OEB announces new prices.</p>
+        <div class="table-wrap"><table id="tb-prices"></table></div>
+      </div>
+      <div class="card">
+        <h2>Keeping it up to date</h2>
+        <p id="dt-update">Upload new Green Button files on the <a href="#upload">Upload</a> page whenever you like. Overlapping dates are merged, so you can download a few months at a time and upload them all.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ UPLOAD -->
+    <section class="page" id="page-upload" hidden>
+      <div class="page-head"><div><h1 id="up-title">Upload your Green Button data</h1><p class="sub" id="up-sub">XML files from your utility's “Green Button – Download My Data”. Overlapping files are fine: readings are merged.</p></div></div>
+      <div class="card" id="auto-card" hidden>
+        <div class="card-head">
+          <div><h2>Automatic download from Alectra</h2><p class="sub" id="auto-sub"></p></div>
+          <span class="badge" id="auto-badge"></span>
+        </div>
+        <form id="auto-form" novalidate hidden>
+          <div class="auto-grid">
+            <label class="fld">Account name<input name="account_name" autocomplete="off" maxlength="100" placeholder="As on your bill"></label>
+            <label class="fld">Account number<input name="account_number" autocomplete="off" inputmode="numeric" maxlength="14" placeholder="10 digits"></label>
+            <label class="fld">Phone number<input name="phone" autocomplete="off" inputmode="tel" maxlength="20" placeholder="(905) 555-0123"></label>
+          </div>
+          <label class="check"><input type="checkbox" name="consent"> I allow this site to sign in to Alectra's Green Button portal with these details and download my electricity usage once a day. I can pause or remove this at any time.</label>
+          <p class="form-msg" id="auto-msg" role="status"></p>
+          <div class="btn-row"><button class="btn primary" type="submit">Save and download</button><button class="btn" type="button" id="auto-cancel" hidden>Cancel</button></div>
+        </form>
+        <div id="auto-status" hidden>
+          <dl class="kv" id="auto-kv"></dl>
+          <p class="form-msg" id="auto-run-msg" role="status"></p>
+          <div class="btn-row">
+            <button class="btn primary" type="button" id="auto-run">Download now</button>
+            <button class="btn" type="button" id="auto-toggle"></button>
+            <button class="btn" type="button" id="auto-edit">Change details</button>
+            <button class="btn danger" type="button" id="auto-remove">Remove</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2 id="up-files-title">Upload files</h2>
+        <p class="sub">Green Button XML files you downloaded yourself.</p>
+        <label class="drop" id="drop">
+          <input type="file" id="up-files" accept=".xml,application/xml,text/xml" multiple>
+          <svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M11 16V7.8l-3.6 3.6L6 10l6-6 6 6-1.4 1.4L13 7.8V16zm-6 4a2 2 0 0 1-2-2v-3h2v3h14v-3h2v3a2 2 0 0 1-2 2z"/></svg>
+          <b>Drop XML files here or click to choose</b>
+          <span class="muted">Up to 30 files, 25 MB each</span>
+        </label>
+        <p class="form-msg" id="up-msg" role="status"></p>
+        <div class="table-wrap"><table id="tb-up-results"></table></div>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <h2>How to get the file</h2>
+          <p class="sub">Alectra Utilities</p>
+          <ol class="steps">
+            <li>Open the <a href="https://alectrautilitiesgbportal.savagedata.com/" target="_blank" rel="noopener noreferrer">Alectra Green Button portal</a> and sign in with the <b>account name</b>, <b>account number</b> and <b>phone number</b> on your bill.</li>
+            <li>Choose <b>Download My Data</b>, tick <b>Electricity Usage Data</b>, and pick a date range. The portal goes back about 2 years; a few months per file works best.</li>
+            <li>Download, then upload the <code>.xml</code> files here. Repeat for earlier months.</li>
+          </ol>
+          <p class="sub" style="margin-top:12px">Other Ontario utilities (Hydro One, Toronto Hydro, Hydro Ottawa…): look for <b>Green Button</b> or <b>Download My Data</b> in your online account and choose XML. Prices and time-of-use hours are Ontario's Regulated Price Plan.</p>
+        </div>
+        <div class="card">
+          <h2>Your uploads</h2>
+          <p class="sub" id="up-coverage"></p>
+          <div class="table-wrap"><table id="tb-imports"></table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ ACCOUNT -->
+    <section class="page" id="page-account" hidden>
+      <div class="page-head"><div><h1>Account</h1><p class="sub" id="ac-sub"></p></div>
+        <button class="btn" id="ac-logout" type="button">Log out</button></div>
+      <div class="grid2">
+        <div class="card">
+          <h2>Your price plan</h2>
+          <p class="sub">The what-if pages compare other plans against this one.</p>
+          <div class="seg" id="ac-plan"></div>
+          <h2 style="margin-top:22px">Change password</h2>
+          <form id="pw-form" class="stack" novalidate>
+            <label class="fld">Current password<input name="current" type="password" autocomplete="current-password" maxlength="256"></label>
+            <label class="fld">New password <small class="muted">8+ characters, with a number and a symbol</small><input name="password" type="password" autocomplete="new-password" maxlength="256"></label>
+            <label class="fld">Confirm new password<input name="confirm" type="password" autocomplete="new-password" maxlength="256"></label>
+            <p class="form-msg" id="pw-msg" role="status"></p>
+            <button class="btn primary" type="submit">Change password</button>
+          </form>
+        </div>
+        <div class="card">
+          <h2>Your data</h2>
+          <p class="sub">Your readings are shown only to you. The site's administrator runs the server and can access the database.</p>
+          <form id="del-form" class="stack" novalidate>
+            <label class="fld">Enter your password to confirm<input name="password" type="password" autocomplete="current-password" maxlength="256"></label>
+            <p class="form-msg" id="del-msg" role="status"></p>
+            <div class="btn-row">
+              <button class="btn danger" type="submit" data-act="data">Delete all my data</button>
+              <button class="btn danger" type="submit" data-act="account">Delete my account</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="foot" id="foot"></footer>
+<div class="tip" id="tip" role="tooltip"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

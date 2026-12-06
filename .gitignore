@@ -1,0 +1,30 @@
+# --- secrets and local settings (copy config.example.toml to config.toml)
+config.toml
+*.key
+.env
+*.env
+
+# --- your data: usage history, downloads, browser sessions, debug screenshots, reports
+data/
+*.db
+*.db-journal
+*.sqlite
+report.html
+
+# --- generated output
+web/
+demo/
+
+# --- Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# --- editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

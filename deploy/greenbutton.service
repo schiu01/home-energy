@@ -1,0 +1,12 @@
+[Unit]
+Description=Home Energy: daily Green Button download for every account with automatic download on
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__USER__
+WorkingDirectory=/opt/green_button
+ExecStart=/opt/green_button/gb download --all
+Nice=10
+TimeoutStartSec=2h
