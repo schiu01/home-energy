@@ -69,7 +69,9 @@ class SqliteBackendTests(unittest.TestCase):
         self.assertEqual(len(st.imports()), 2)
         u = auth.get_user(self.conn, user_id=u.id)
         self.assertEqual(u.data_version, 2)
-        blob = dashboards.get(self.conn, u, RateBook())
+        steps = []
+        blob = dashboards.get(self.conn, u, RateBook(), progress=lambda f, label: steps.append(f))
+        self.assertTrue(steps and steps == sorted(steps) and 0 <= steps[0] and steps[-1] <= 1)  # progress only moves forward
         self.assertEqual(dashboards.get(self.conn, u, RateBook()), blob)  # cached
         self.assertEqual(st.delete_all(), 960)
         with self.assertRaises(dashboards.NotEnoughData):

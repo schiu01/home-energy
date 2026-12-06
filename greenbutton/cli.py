@@ -274,6 +274,7 @@ def cmd_report(ctx: Ctx, args) -> None:
     delivered, received, last_import = _load(ctx, args)
     a = analytics.analyze(delivered, ctx.rates, received)
     payload = webdata.build(a, delivered, ctx.rates, current_plan=u.current_plan, last_import=last_import)
+    payload["site"] = db.get_site(ctx.conn())
     out = Path(getattr(args, "out", None) or ctx.data_dir / "report.html")
     report.render_standalone(payload, out)
     print(f"Standalone report written to {out}")
@@ -524,6 +525,22 @@ def cmd_users(ctx: Ctx, args) -> None:
         print(f"{u.username} is {'now' if args.action == 'make-admin' else 'no longer'} an admin.")
 
 
+def cmd_site(ctx: Ctx, args) -> None:
+    c = ctx.conn()
+    db.init_schema(c)
+    if args.reset:
+        args.title, args.subtitle = db.DEFAULT_SITE["title"], db.DEFAULT_SITE["subtitle"]
+    if args.title is not None or args.subtitle is not None:
+        cur = db.get_site(c)
+        try:
+            db.set_site(c, cur["title"] if args.title is None else args.title,
+                        cur["subtitle"] if args.subtitle is None else args.subtitle)
+        except ValueError as exc:
+            sys.exit(str(exc))
+    s = db.get_site(c)
+    print(f"Title:    {s['title']}\nSubtitle: {s['subtitle'] or '(none)'}")
+
+
 def cmd_invite(ctx: Ctx, args) -> None:
     c = ctx.conn()
     db.init_schema(c)
@@ -615,6 +632,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("name", nargs="?")
     p.add_argument("--admin", action="store_true", help="with add: make the account an admin")
 
+    p = sub.add_parser("site", help="show or change the web app's title and subtitle")
+    p.add_argument("--title", help="e.g. \"Smith Family Energy\" (1-40 characters)")
+    p.add_argument("--subtitle", help="shown under the title (up to 60 characters; \"\" for none)")
+    p.add_argument("--reset", action="store_true", help="back to Home Energy / Green Button")
+
     p = sub.add_parser("invite", help="show or change the sign-up invite code")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--new", action="store_true", help="generate a new code (the old one stops working)")
@@ -630,7 +652,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         {"login": cmd_login, "download": cmd_download, "inspect": cmd_inspect, "connect-auth": cmd_connect_auth, "import": cmd_import,
          "analyze": cmd_analyze, "report": cmd_report, "export": cmd_export, "sample": cmd_sample,
-         "status": cmd_status, "setup": cmd_setup, "db": cmd_db, "users": cmd_users, "invite": cmd_invite,
+         "status": cmd_status, "setup": cmd_setup, "db": cmd_db, "users": cmd_users, "invite": cmd_invite, "site": cmd_site,
          "serve": cmd_serve}[args.cmd](ctx, args)
     except download.DownloadError as exc:
         sys.exit(f"Download failed: {exc}")

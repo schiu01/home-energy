@@ -393,7 +393,9 @@ def _run_steps(page, steps: list[dict], start: date, end: date, out_dir: Path, l
                     page.wait_for_timeout(1000)
                     if downloads:
                         dl = downloads[0]
-                        target = out_dir / f"{stamp}-{dl.suggested_filename or 'greenbutton.xml'}"
+                        # The name comes from the website: keep it to a plain file name inside out_dir.
+                        safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(dl.suggested_filename or "").name).lstrip(".")
+                        target = out_dir / f"{stamp}-{safe[:100] or 'greenbutton.xml'}"
                         dl.save_as(target)
                         log(f"Saved {target}")
                         return target

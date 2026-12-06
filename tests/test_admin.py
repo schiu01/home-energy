@@ -54,6 +54,19 @@ class AdminTests(unittest.TestCase):
         cl.post("/api/admin/invite", json={"action": "off"}, headers=HDR)
         self.assertIsNone(cl.get("/api/admin").get_json()["invite_code"])
 
+    def test_site_name(self):
+        anon = self.app.test_client()
+        self.assertEqual(anon.get("/api/me").get_json()["site"], {"title": "Home Energy", "subtitle": "Green Button"})
+        fcl, _ = self.login("friend")
+        self.assertEqual(fcl.post("/api/admin/site", json={"title": "X"}, headers=HDR).status_code, 403)
+        cl, _ = self.login("boss")
+        for bad in ({"title": "", "subtitle": ""}, {"title": "x" * 41, "subtitle": ""}, {"title": "ok", "subtitle": "y" * 61}):
+            self.assertEqual(cl.post("/api/admin/site", json=bad, headers=HDR).status_code, 400)
+        r = cl.post("/api/admin/site", json={"title": "  Smith   Family\x00 Energy ", "subtitle": ""}, headers=HDR)
+        self.assertEqual(r.get_json()["site"], {"title": "Smith Family Energy", "subtitle": ""})
+        self.assertEqual(anon.get("/api/me").get_json()["site"]["title"], "Smith Family Energy")
+        self.assertEqual(cl.get("/api/admin").get_json()["site"]["subtitle"], "")
+
     def test_block_ends_sessions_and_login(self):
         fcl, _ = self.login("friend")
         self.assertEqual(fcl.get("/api/imports").status_code, 200)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import zipfile
 from dataclasses import dataclass
@@ -80,6 +81,42 @@ def parse_bytes(data: bytes, name: str = "") -> list[Reading]:
 # --------------------------------------------------------------------------- XML
 
 
+# Limits for untrusted files (uploads): anything outside them is refused or skipped, so a crafted
+# file can't make the parser or the dashboard do unbounded work.
+MAX_POW10 = 12                          # powerOfTenMultiplier; real files use -3..3
+EARLIEST = datetime(2000, 1, 1, tzinfo=timezone.utc)
+MAX_INTERVAL_KWH = 100_000.0
+MAX_BILL_DAYS = 100
+MAX_MONEY = 1_000_000.0
+
+
+def _xml(data: bytes) -> ET.Element:
+    """Parse XML from an untrusted source. DTDs (and with them entity tricks) are refused outright."""
+    if re.search(rb"<!\s*(?:DOCTYPE|ENTITY)", data, re.I):
+        raise ParseError("XML files with a DOCTYPE or entities aren't accepted.")
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ParseError(f"not valid XML: {exc}") from exc
+
+
+def _int(s: str | None, lo: int, hi: int) -> int | None:
+    """A whole number within [lo, hi], or None (short strings only: no huge-number arithmetic)."""
+    if s is None or len(s) > 20:
+        return None
+    try:
+        v = int(s)
+    except ValueError:
+        return None
+    return v if lo <= v <= hi else None
+
+
+def _plausible(start: int, duration: int, kwh: float) -> bool:
+    latest = datetime.now(timezone.utc).timestamp() + 2 * 86400
+    return (EARLIEST.timestamp() <= start <= latest and 60 <= duration <= 86400
+            and math.isfinite(kwh) and abs(kwh) <= MAX_INTERVAL_KWH)
+
+
 def _text(el: ET.Element | None, path: str, default: str | None = None) -> str | None:
     if el is None:
         return default
@@ -103,10 +140,7 @@ def parse_espi_xml(data: bytes, dst_fix: str = "auto") -> list[Reading]:
     meter register reads in the same file and corrects it if that's what fits; "on"
     always corrects; "off" never does.
     """
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise ParseError(f"not valid XML: {exc}") from exc
+    root = _xml(data)
 
     # A file may be a full feed or a single entry.
     entries = root.findall("atom:entry", NS) if root.tag == f"{{{ATOM}}}feed" else [root]
@@ -123,11 +157,14 @@ def parse_espi_xml(data: bytes, dst_fix: str = "auto") -> list[Reading]:
         self_href = (links.get("self") or [""])[0]
         rt = content.find("espi:ReadingType", NS)
         if rt is not None:
+            pow10 = _int(_text(rt, "espi:powerOfTenMultiplier", "0"), -MAX_POW10, MAX_POW10)
+            if pow10 is None:
+                raise ParseError("the file's powerOfTenMultiplier is out of range")
             reading_types[self_href] = {
-                "pow10": int(_text(rt, "espi:powerOfTenMultiplier", "0")),
-                "uom": int(_text(rt, "espi:uom", str(UOM_WH))),
-                "flow": int(_text(rt, "espi:flowDirection", str(FLOW_FORWARD))),
-                "accumulation": int(_text(rt, "espi:accumulationBehaviour", "4")),
+                "pow10": pow10,
+                "uom": _int(_text(rt, "espi:uom", str(UOM_WH)), 0, 1000),
+                "flow": _int(_text(rt, "espi:flowDirection", str(FLOW_FORWARD)), 0, 1000),
+                "accumulation": _int(_text(rt, "espi:accumulationBehaviour", "4"), 0, 1000),
             }
         if content.find("espi:MeterReading", NS) is not None:
             related = [h for h in links.get("related", []) if "ReadingType" in h]
@@ -159,28 +196,32 @@ def parse_espi_xml(data: bytes, dst_fix: str = "auto") -> list[Reading]:
             # Meter register (odometer) reads: not usage, but useful to check timestamps.
             if rt["flow"] == FLOW_FORWARD:
                 for ir in block.findall("espi:IntervalReading", NS):
-                    st, val = _text(ir, "espi:timePeriod/espi:start"), _text(ir, "espi:value")
+                    st = _int(_text(ir, "espi:timePeriod/espi:start"), 0, 2 ** 40)
+                    val = _int(_text(ir, "espi:value"), -10 ** 18, 10 ** 18)
                     if st is not None and val is not None:
-                        registers[int(st)] = int(val) * 10 ** rt["pow10"] / 1000.0
+                        registers[st] = val * 10 ** rt["pow10"] / 1000.0
             continue
         direction = DIRECTIONS.get(rt["flow"])
         if direction is None:
             continue
         scale = 10 ** rt["pow10"] / 1000.0  # value * 10^pow10 Wh -> kWh
         for ir in block.findall("espi:IntervalReading", NS):
-            start = _text(ir, "espi:timePeriod/espi:start")
-            duration = _text(ir, "espi:timePeriod/espi:duration")
-            value = _text(ir, "espi:value")
-            if start is None or duration is None or value is None or int(duration) <= 0:
-                continue  # zero-length readings are register snapshots
-            cost = _text(ir, "espi:cost")
+            start = _int(_text(ir, "espi:timePeriod/espi:start"), 0, 2 ** 40)
+            duration = _int(_text(ir, "espi:timePeriod/espi:duration"), 0, 2 ** 40)
+            value = _int(_text(ir, "espi:value"), -10 ** 18, 10 ** 18)
+            if start is None or not duration or value is None:
+                continue  # zero-length readings are register snapshots; out-of-range values are skipped
+            kwh = value * scale
+            if not _plausible(start, duration, kwh):
+                continue
+            cost = _int(_text(ir, "espi:cost"), -10 ** 15, 10 ** 15)
             readings.append(Reading(
-                start=datetime.fromtimestamp(int(start), tz=timezone.utc),
-                duration=int(duration),
-                kwh=int(value) * scale,
+                start=datetime.fromtimestamp(start, tz=timezone.utc),
+                duration=duration,
+                kwh=kwh,
                 direction=direction,
                 # ESPI cost is in hundred-thousandths of the currency unit.
-                cost=int(cost) / 100000.0 if cost is not None else None,
+                cost=cost / 100000.0 if cost is not None else None,
             ))
     if dst_fix == "on" or (dst_fix == "auto" and _stamped_without_dst(readings, registers)):
         readings = _apply_dst_fix(readings)
@@ -322,6 +363,10 @@ def parse_csv(text: str) -> list[Reading]:
                 cost = float(re.sub(r"[^\d.\-]", "", row[c_cost]))
             except ValueError:
                 pass
+        if not _plausible(int(start.timestamp()), duration, kwh):
+            continue
+        if cost is not None and not math.isfinite(cost):
+            cost = None
         direction = "delivered"
         if c_type is not None and c_type < len(row) and re.search(r"gen|export|receiv|reverse", row[c_type], re.I):
             direction = "received"
@@ -362,10 +407,23 @@ def _num(el: ET.Element | None, path: str) -> float | None:
     x = el.find(path, NS) if el is not None else None
     if x is None or x.text is None or not x.text.strip():
         return None
+    if len(x.text) > 40:
+        return None
     try:
-        return float(x.text)
+        v = float(x.text)
     except ValueError:
         return None
+    return v if math.isfinite(v) else None
+
+
+def _mult(el: ET.Element | None, path: str) -> int | None:
+    """A powerOfTenMultiplier: None if absent, ParseError if out of range."""
+    v = _num(el, path)
+    if v is None:
+        return None
+    if v != int(v) or abs(v) > MAX_POW10:
+        raise ParseError("the file's powerOfTenMultiplier is out of range")
+    return int(v)
 
 
 def _line_kind(note: str, unit_cost: float | None) -> str:
@@ -391,45 +449,52 @@ def parse_bills(data: bytes) -> list[dict]:
     times their rates, plus delivery and regulatory, equal 'Total Electricity Charges', and HST and
     the Ontario Electricity Rebate are 13% and the OER rate of that.
     """
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise ParseError(f"not valid XML: {exc}") from exc
+    root = _xml(data)
     bills = []
+    latest = datetime.now(timezone.utc).timestamp() + 40 * 86400
     for s in root.iter(f"{{{ESPI}}}UsageSummary"):
+        if len(bills) >= 600:  # 50 years of monthly bills; more is not a real file
+            break
         start = _num(s, "espi:billingPeriod/espi:start")
         duration = _num(s, "espi:billingPeriod/espi:duration")
-        if start is None or not duration:
+        if start is None or not duration or not (EARLIEST.timestamp() <= start <= latest) \
+                or not (0 < duration <= MAX_BILL_DAYS * 86400):
             continue
         kwh_raw = _num(s, "espi:overallConsumptionLastPeriod/espi:value")
-        kwh_mult = _num(s, "espi:overallConsumptionLastPeriod/espi:powerOfTenMultiplier") or 0
+        kwh_mult = _mult(s, "espi:overallConsumptionLastPeriod/espi:powerOfTenMultiplier") or 0
         # Labelled Wh (uom 72), but after the multiplier Alectra's value is kWh (matches the bill's
         # "Usage (unadjusted)" line and the hourly data).
         kwh = round(kwh_raw * 10 ** kwh_mult, 3) if kwh_raw is not None else None
         lines, info = [], {}
-        for d in s.findall("espi:costAdditionalDetailLastPeriod", NS):
-            note = (d.findtext("espi:note", "", NS) or "").strip()
-            mult = _num(d, "espi:measurement/espi:powerOfTenMultiplier")
+        if kwh is not None and abs(kwh) > MAX_INTERVAL_KWH * 10:
+            kwh = None
+        for d in s.findall("espi:costAdditionalDetailLastPeriod", NS)[:200]:
+            note = " ".join((d.findtext("espi:note", "", NS) or "").split())[:120]
+            mult = _mult(d, "espi:measurement/espi:powerOfTenMultiplier")
             amount = _num(d, "espi:amount")
             value = _num(d, "espi:measurement/espi:value")
             uom = _num(d, "espi:measurement/espi:uom")
             unit_cost = _num(d, "espi:unitCost")
             if amount is not None:
                 dollars = amount * 10 ** (mult if mult is not None else -2)
+                if abs(dollars) > MAX_MONEY:
+                    continue
                 if note.lower() == "amount due":
                     info["amount_due"] = round(dollars, 2)
                     continue
-                rate = unit_cost / 1000 if unit_cost else None
+                rate = unit_cost / 1000 if unit_cost and 0 < unit_cost < 10_000 else None
                 kind = _line_kind(note, unit_cost)
                 ps, pd = _num(d, "espi:itemPeriod/espi:start"), _num(d, "espi:itemPeriod/espi:duration")
+                ok_period = ps is not None and pd and EARLIEST.timestamp() <= ps <= latest \
+                    and 0 < pd <= MAX_BILL_DAYS * 86400
                 lines.append({"label": note, "kind": kind, "amount": round(dollars, 2),
                               "rate": rate, "kwh": round(dollars / rate, 2) if rate else None,
-                              "period": [int(ps), int(ps + pd)] if ps is not None and pd else None})
+                              "period": [int(ps), int(ps + pd)] if ok_period else None})
             elif value is not None:
                 key = note.lower()
-                if key == "total electricity charges":
+                if key == "total electricity charges" and abs(value * 10 ** (mult or 0)) <= MAX_MONEY:
                     info["stated_subtotal"] = round(value * 10 ** (mult or 0), 2)
-                elif key in ("bill date", "due date") and uom == 27:
+                elif key in ("bill date", "due date") and uom == 27 and EARLIEST.timestamp() <= value <= latest:
                     info[key.replace(" ", "_")] = int(value)
         if not lines:
             continue

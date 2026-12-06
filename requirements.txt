@@ -4,3 +4,6 @@ flask>=3.0
 waitress>=3.0
 pymysql>=1.1
 cryptography>=42
+# Forecast models (ARIMA, Holt-Winters, harmonic regression); optional: without them only the simple models run
+numpy>=1.26
+statsmodels>=0.14

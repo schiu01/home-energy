@@ -9,4 +9,9 @@ User=__USER__
 WorkingDirectory=/opt/green_button
 ExecStart=/opt/green_button/gb download --all
 Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+# The headless browser can use a lot of memory; keep it from taking the machine down.
+MemoryMax=2G
 TimeoutStartSec=2h

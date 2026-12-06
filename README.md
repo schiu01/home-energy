@@ -132,7 +132,7 @@ only their own data. Uploads are merged, so overlapping files are fine.
 
 **Admin page:** administrators get an **Admin** tab in the web app. It lists everyone
 who signed up (data, bills, last login, automatic-download status) and lets you show,
-change or close the invite code, reset passwords, rename, change the price plan,
+change or close the invite code, set the site's title and subtitle, reset passwords, rename, change the price plan,
 make or remove admins, block or unblock, set up or remove Alectra details, and delete
 data or accounts. A blocked account is logged out, can't log in and isn't downloaded
 for; its data is kept. You can't block, demote or delete yourself there. The same
@@ -146,6 +146,7 @@ tasks are available on the command line:
 | Add an account yourself | `gb users add NAME [--admin]` |
 | Remove an account and its data | `gb users delete NAME` |
 | Admin rights | `gb users make-admin NAME`, `gb users remove-admin NAME` |
+| Site title and subtitle (header and browser tab) | `gb site`, `gb site --title "Smith Family Energy" --subtitle ""`, `gb site --reset` |
 | Block / unblock an account | `gb users block NAME`, `gb users unblock NAME` |
 | Logs | `journalctl -u greenbutton-web -f` |
 | After updating the code | `sudo systemctl restart greenbutton-web` |
@@ -176,8 +177,26 @@ HttpOnly, SameSite=Lax and Secure over HTTPS, and only their SHA-256 is stored.
 Sessions last 30 days from last use. Logins are rate-limited (8 failures per IP
 and username per 15 minutes) and so are sign-ups (5 per IP per hour). State-changing
 requests need a custom header and a same-site Origin (CSRF protection). Uploads
-must be XML (no DOCTYPE), 25 MB per file and 30 files per batch. You, as the server
+must be XML (no DOCTYPE), 25 MB per file, 30 files and 100 MB per batch. You, as the server
 admin, can read everyone's data in the database; the Account page tells users that.
+
+**Denial-of-service limits:**
+- nginx, per client IP: 10 requests a second (bursts of 60), 20 connections,
+  10 logins or sign-ups a minute, 6 uploads a minute; 64 KB request bodies except
+  uploads; slow clients are timed out. The rate-limit zones live in
+  `/etc/nginx/conf.d/greenbutton-limits.conf`.
+- The app enforces its own limits as well:
+  - 300 API calls a minute per IP (`api_requests_per_minute` under `[web]`);
+  - 10 wrong current passwords per account per 15 minutes, 30 logins per account an hour,
+    at most 20 sessions per account;
+  - 2 uploads parsed at a time;
+  - 400,000 readings and 600 bills per account.
+- Uploaded XML is checked before any arithmetic: multipliers, timestamps, durations and
+  amounts outside sensible ranges are refused or skipped, so a crafted file can't make
+  the parser or a dashboard build run indefinitely.
+- Dashboards are built one at a time; requests waiting more than a minute get "busy, try again".
+  Rate-limit memory is bounded.
+- systemd caps the web app at 1.5 GB of memory and 64 tasks (the download jobs at 2 GB).
 
 `gb report` still writes `data/report.html`, a single-file snapshot of your own
 dashboard that opens from disk.
@@ -186,10 +205,11 @@ The dashboard has these pages:
 
 | Page | What it answers |
 |---|---|
-| **Overview** | **Projection for the month in progress** (usage and cost on each plan, with a likely range, against last month and the same month last year), usage trends, monthly TOU breakdown, average day, heatmap, unusual days |
+| **Overview** | **Projection for the month in progress** (usage and cost on each plan, with a likely range, against last month and the same month last year), your last 3 bills, usage trends, monthly TOU breakdown, average day, heatmap, unusual days. A period switch (this year, past 12 months, past 6 months, all data; default 12 months) recalculates the tiles, charts and tables for that period. The bills card shows the last 3 bills as cards, or the last 6 or 12 as a chart and a table with expandable breakdowns. **Power draw, last 48 or 72 hours**: your newest readings at the finest detail stored (hourly for Alectra) as average kW, coloured by price period, against what's usual for that hour and your always-on load, with the stretches that ran well above usual and the kind of appliance that draws that much. A link leads to the Forecasts tab |
+| **Forecasts** | This month and the next 12 months from six forecasting models, with a seasonal outlook and a back-tested accuracy comparison (see *Forecasting models*) |
 | **Seasons** | Typical usage for winter (Dec–Feb), spring, summer and fall; each season compared with its typical level and with the year before; the typical day per season. **Compare a period with its season**: the last 7 or 30 days, this or last month, the season so far, or any past season, against the typical for the season or the same season last year, with the cost difference and where in the day it comes from |
 | **Plan what-if** | "If I were on a different plan, how would my bill change?" Pick your current plan; see each alternative's total, monthly cost and the difference, for the last 3/6/12/24 months or all data |
-| **Shift what-if** | "If I moved usage from these hours to those, what would I save?" Presets (evening → overnight, EV charging, daytime → after 7 pm, morning peak → midday) or drag across a 24-hour grid that shows TOU/ULO prices; set a % or kWh/day; weekdays or every day. Shows savings per plan, the before/after average day, and savings by month |
+| **Shift what-if** | "If I moved usage from these hours to those, what would I save?" Presets (evening → overnight, EV charging, daytime → after 7 pm, morning peak → midday) or drag across a 24-hour grid that shows TOU/ULO prices; set a % or kWh/day; weekdays or every day. Only usage above the always-on load moves (measured, or your own figure); the grid shows kWh per hour before and after. Shows savings per plan, the before/after average day, and savings by month. An appliance guide lists which appliances use the most and are worth moving (EV, pool pump, water heater, dryer, dishwasher…), with the saving per use at current prices and a button to try each in the calculator |
 | **Data** | Coverage, the price schedules in use, CSV downloads |
 | **Upload** | Automatic download from Alectra (set up, Download now, pause, remove); drop Green Button XML files; upload history |
 | **Account** (your name, top right) | Price plan, change password, delete data or account, log out |
@@ -199,6 +219,29 @@ The Seasons and what-if pages can show the **electricity charge** alone, or the
 Rebate in effect at the time. Delivery and regulatory charges are the same on every
 plan, so they don't affect the difference. Each account's current plan is saved on
 the server (Account page, or the Plan what-if page).
+
+## Forecasting models
+
+The **Forecasts** tab runs several standard models on your own history
+(`greenbutton/forecast.py`). Each is back-tested: every one of the last 6 complete months is
+forecast from only the data before it, and the average miss ranks the models. The chart shows the
+last 12 complete months as grouped bars, each month's actual use next to what the selected model
+forecast for it a month ahead, so you can see how close it has been before trusting the months ahead.
+
+| Model | What it does | Needs |
+|---|---|---|
+| Recent level + last year's change | Average of the last 3 weeks (weekdays and weekends apart), adjusted by how usage changed between the same weeks a year earlier. Month in progress only; the Overview projection uses it until SARIMA can run | 3 weeks |
+| Seasonal naive | The same days last year, scaled by the last 8 weeks against the same weeks a year earlier | 14 months |
+| Harmonic regression | Daily kWh = level + yearly cycle (sine/cosine terms) + weekend/holiday effect, least squares | 10 months |
+| ARIMA with yearly cycle | The harmonic regression with ARIMA(2,0,1) errors (dynamic harmonic regression), so recent spells carry forward | 10 months |
+| Seasonal ARIMA (monthly) | SARIMA(1,0,0)(0,1,0)[12] on kWh per day by month. Sets the Overview projection's month total | 15 full months |
+| Holt-Winters (monthly) | Exponential smoothing with a multiplicative yearly season on kWh per day by month | 24 full months |
+| Average of all models | The plain average, month by month, of every other model that forecasts that month (its back-test averages their back-test forecasts the same way) | 2 models |
+
+The models forecast kWh, not cost, and can't know the weather. ARIMA, SARIMA and Holt-Winters
+use `statsmodels` (in `requirements.txt`); without it the other models still run. A linear trend
+term is deliberately left out of the yearly-cycle models: with a year or two of data it
+extrapolated badly and back-tested worse.
 
 ## How the download works
 
@@ -287,7 +330,8 @@ Global options: `--config FILE`, `--data-dir DIR`, `--user NAME`.
 
 ## What the analysis includes
 
-- **Month-end projection**: the month in progress is forecast day by day from your last three weeks (weekdays and weekends/holidays apart, with their hourly shape), adjusted for how your usage changed over the same weeks a year earlier, and priced hour by hour on all three plans. The likely range comes from backtesting the same method on every past complete month from the same day of the month (10th–90th percentile of the outcomes); `gb analyze` prints the projection too.
+- **Month-end projection**: the month's total comes from Seasonal ARIMA (SARIMA(1,0,0)(0,1,0)[12] on monthly kWh per day) once there are 15 complete months in a row and `statsmodels` is installed; before that, from your last three weeks adjusted for how usage changed over the same weeks a year earlier. Either way the remaining days get the hourly shape of your last three weeks (weekdays and weekends/holidays apart) and are priced hour by hour on all three plans. The likely range comes from backtesting the same method on every past complete month from the same day of the month (10th–90th percentile of the outcomes); `gb analyze` prints the projection too.
+- **Weather**: Green Button files carry no temperature or weather data (only readings, costs, Time-of-Use periods, bills and power-quality counters), so none of the charts or forecasts use it.
 - **Totals and trends**: kWh per day and month, 7-day average, the last 30 days compared with the 30 days before and with the same period a year earlier.
 - **Price-plan comparison**: each hour is priced under TOU, ULO and Tiered using the OEB prices in effect on that date, including weekend and holiday rules and the summer/winter tier thresholds. It also shows how much evening use you would need to move overnight for ULO to pay off.
 - **Time-of-use breakdown**: kWh in off-, mid- and on-peak periods by month.

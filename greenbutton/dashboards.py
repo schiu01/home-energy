@@ -18,7 +18,7 @@ from .store import Store
 
 _CODE = hashlib.sha256(b"".join(
     (Path(__file__).parent / f).read_bytes()
-    for f in ("analytics.py", "webdata.py", "rates.py", "parser.py", "billing.py"))).hexdigest()[:12]
+    for f in ("analytics.py", "webdata.py", "rates.py", "parser.py", "billing.py", "forecast.py"))).hexdigest()[:12]
 MIN_HOURS = 48  # less than two days isn't worth analysing
 
 
@@ -39,28 +39,47 @@ def load_readings(store: Store):
     return delivered, received
 
 
-def build(conn, user: auth.User, rates: RateBook) -> dict:
+def build(conn, user: auth.User, rates: RateBook, progress=None) -> dict:
+    progress = progress or (lambda f, label: None)
     store = Store(conn, user.id)
+    progress(0.02, "Loading your readings")
     delivered, received = load_readings(store)
     if len(delivered) < MIN_HOURS:
         raise NotEnoughData(f"{len(delivered)} hourly readings stored; at least {MIN_HOURS} are needed.")
-    a = analytics.analyze(delivered, rates, received)
+    progress(0.1, f"Analysing {len(delivered):,} hourly readings")
+    a = analytics.analyze(delivered, rates, received, progress=lambda f, label: progress(0.1 + 0.75 * f, label))
+    progress(0.86, "Checking your bills")
     a["billing"] = billing.summarize(store.bills(), delivered, rates)
+    progress(0.9, "Preparing charts and price schedules")
     payload = webdata.build(a, delivered, rates, current_plan=user.current_plan, last_import=store.last_import())
     payload["user"] = user.username
     return payload
 
 
-def get(conn, user: auth.User, rates: RateBook, *, force: bool = False) -> bytes:
+def _fingerprint(user: auth.User, rates: RateBook) -> str:
+    return f"{user.data_version}:{rates_fingerprint(rates)}:{_CODE}"
+
+
+def cached(conn, user: auth.User, rates: RateBook) -> bytes | None:
+    """The stored dashboard if it's current, without building anything."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT payload FROM reports WHERE user_id=%s AND fingerprint=%s", (user.id, _fingerprint(user, rates)))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def get(conn, user: auth.User, rates: RateBook, *, force: bool = False, progress=None) -> bytes:
     """gzip-compressed JSON of the user's dashboard; rebuilt when stale."""
-    fp = f"{user.data_version}:{rates_fingerprint(rates)}:{_CODE}"
+    fp = _fingerprint(user, rates)
     if not force:
         with conn.cursor() as cur:
             cur.execute("SELECT payload FROM reports WHERE user_id=%s AND fingerprint=%s", (user.id, fp))
             row = cur.fetchone()
         if row:
             return row[0]
-    payload = build(conn, user, rates)
+    payload = build(conn, user, rates, progress)
+    if progress:
+        progress(0.95, "Saving your dashboard")
     blob = gzip.compress(json.dumps(payload, separators=(",", ":")).encode(), compresslevel=6)
     with conn.cursor() as cur:
         cur.execute(db.upsert(conn, "reports", ["user_id", "fingerprint", "payload", "built_at"], ["user_id"],

@@ -14,7 +14,7 @@ const pct = (x, d = 0) => (x > 0 ? "+" : x < 0 ? "−" : "") + fmt(Math.abs(x), 
 const cents = x => fmt(x * 100, 1) + "¢";
 const el = (tag, attrs = {}, parent) => { const e = document.createElementNS(NS, tag);
   for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
-const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const dlabel = s => { const [y, m, d] = s.split("-"); return `${MONTHS[+m - 1]} ${+d}, ${y}`; };
 const mlabel = s => { const [y, m] = s.split("-"); return `${MONTHS[+m - 1]} ${y}`; };
@@ -143,7 +143,7 @@ const PRESETS = [
    from: [7, 8, 9, 10], to: [11, 12, 13, 14], mode: "pct", pct: 30, days: "weekdays"},
 ];
 const defaultState = () => ({
-  range: "12m", basis: "commodity", current: null, dailyRange: 0,
+  range: "12m", basis: "commodity", current: null, dailyRange: 0, ovRange: "12m", rcHours: 48, billCount: 3, fcModel: null,
   ssPeriod: "last30", ssInstance: null, ssAgainst: "typical",
   shift: {preset: "evening", ...structuredClone(PRESETS[0])},
 });
@@ -157,9 +157,10 @@ const save = () => localStorage.setItem(STORE_KEY, JSON.stringify(state));
 let D, A, DAYS, MONTHS_META, SCHED;
 
 // =====================================================================  pricing engine
-function rangeDays() {
-  if (state.range === "all") return DAYS;
-  const n = {"3m": 3, "6m": 6, "12m": 12, "24m": 24}[state.range];
+function rangeDays(range = state.range) {
+  if (range === "all") return DAYS;
+  if (range === "year") { const y = DAYS[DAYS.length - 1].d.slice(0, 4); return DAYS.filter(d => d.d >= `${y}-01-01`); }
+  const n = {"3m": 3, "6m": 6, "12m": 12, "24m": 24}[range];
   const last = new Date(DAYS[DAYS.length - 1].d + "T12:00:00");
   const cut = new Date(last); cut.setMonth(cut.getMonth() - n);
   const cutS = cut.toISOString().slice(0, 10);
@@ -204,22 +205,27 @@ function price(days, kwhOf = d => d.k) {
 }
 
 // =====================================================================  shift scenario
+// Always-on load (kW = kWh in each hour) that no shift can move: measured as the typical
+// quietest hour of the day, or the user's own figure.
+const measuredBaseW = () => Math.round((A.summary.baseload_kw || 0) * 1000);
+const baseW = () => state.shift.base_w ?? measuredBaseW();
 function shiftConfig() {
   const s = state.shift, from = [...new Set(s.from)].sort((a, b) => a - b);
   const to = [...new Set(s.to)].filter(h => !from.includes(h)).sort((a, b) => a - b);
-  return {...s, from, to};
+  return {...s, from, to, base: baseW() / 1000};
 }
 function shifter(cfg) {
   let moved = 0, nDays = 0;
+  const movable = (k, h) => Math.max(0, k[h] - cfg.base);
   const fn = day => {
     if (cfg.days === "weekdays" && day.w) return day.k;
     if (!cfg.from.length || !cfg.to.length) return day.k;
-    const avail = sum(cfg.from.map(h => day.k[h]));
+    const avail = sum(cfg.from.map(h => movable(day.k, h)));
     if (avail <= 0) return day.k;
     const mv = cfg.mode === "pct" ? avail * cfg.pct / 100 : Math.min(cfg.kwh, avail);
     moved += mv; nDays++;
     const k = day.k.slice();
-    cfg.from.forEach(h => k[h] -= mv * day.k[h] / avail);
+    cfg.from.forEach(h => k[h] -= mv * movable(day.k, h) / avail);
     cfg.to.forEach(h => k[h] += mv / cfg.to.length);
     return k;
   };
@@ -262,30 +268,70 @@ function deltaSpan(d, base) {
 }
 
 // =====================================================================  OVERVIEW
+// ---- Overview period: this year, past 12 / 6 months or all data. Everything below the projection
+// and bills cards is recalculated from the hourly data of the days in the period.
+const OV_RANGES = [["year", "This year"], ["12m", "Past 12 months"], ["6m", "Past 6 months"], ["all", "All data"]];
+const ovDays = () => rangeDays(state.ovRange || "12m");
+const ovText = () => state.ovRange === "all" ? "all your data" : state.ovRange === "year" ? `${DAYS[DAYS.length - 1].d.slice(0, 4)} so far`
+  : state.ovRange === "6m" ? "the past 6 months" : "the past 12 months";
+const daySum = d => sum(d.k);
+const median = xs => { const s = xs.slice().sort((a, b) => a - b), n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : 0; };
+function ovStats(days) {
+  const full = days.filter(d => d.c), total = sum(days.map(daySum));
+  const base = median(full.map(d => Math.min(...d.k)));
+  let peak = {v: -1};
+  days.forEach(d => d.k.forEach((v, h) => { if (v > peak.v) peak = {v, d: d.d, h}; }));
+  const months = new Map();
+  for (const d of days) {
+    const key = d.d.slice(0, 7);
+    if (!months.has(key)) months.set(key, {month: key, kwh: 0, days: 0, dim: MONTHS_META[d.m].dim,
+      tou_kwh: {off_peak: 0, mid_peak: 0, on_peak: 0}});
+    const m = months.get(key); m.days++;
+    d.k.forEach((v, h) => { m.kwh += v; m.tou_kwh[{o: "off_peak", m: "mid_peak", p: "on_peak"}[d.t[h]]] += v; });
+  }
+  const monthly = [...months.values()].map(m => ({...m, partial: m.days < m.dim, avg_daily_kwh: m.kwh / m.days}));
+  const hourAvg = ds => Array.from({length: 24}, (_, h) => ds.length ? sum(ds.map(d => d.k[h])) / ds.length : null);
+  const dowOf = d => (new Date(d.d + "T12:00:00").getDay() + 6) % 7;  // Mon = 0
+  const by_dow = WEEKDAY_NAMES.slice(1).concat(WEEKDAY_NAMES[0]).map((name, i) => {
+    const ds = full.filter(d => dowOf(d) === i);
+    return {dow: name, avg_kwh: ds.length ? sum(ds.map(daySum)) / ds.length : 0};
+  });
+  const top_days = full.map(d => ({date: d.d, dow: WEEKDAY_NAMES[(dowOf(d) + 1) % 7], kwh: daySum(d)}))
+    .sort((a, b) => b.kwh - a.kwh).slice(0, 10);
+  return {total, full, avg: full.length ? sum(full.map(daySum)) / full.length : 0, base,
+    alwaysShare: total ? base * 24 * days.length / total * 100 : 0, peak, monthly, by_dow, top_days,
+    profile: {weekday: hourAvg(full.filter(d => !d.w)), off_day: hourAvg(full.filter(d => d.w))}};
+}
 function renderOverview() {
-  const S = A.summary;
-  $("period").textContent = `${dlabel(S.start.slice(0, 10))} – ${dlabel(S.end.slice(0, 10))} · ${S.days} days of ${S.interval_minutes}-minute readings`;
+  const S = A.summary, days = ovDays(), O = ovStats(days), first = days[0].d, last = days[days.length - 1].d;
+  seg($("ov-range"), OV_RANGES.map(([v, l]) => [v, v === "year" ? `This year (${last.slice(0, 4)})` : l]), state.ovRange || "12m",
+    v => { state.ovRange = v; save(); hideTip(); renderOverview(); });
+  $("period").textContent = `${dlabel(first)} – ${dlabel(last)} · ${days.length} days (${O.full.length} complete) of ${S.interval_minutes}-minute readings`;
+  const P = price(days), best = PLANS.reduce((a, b) => P[b.id] < P[a.id] ? b : a);
   const tiles = [
-    ["Total usage", fmt(S.total_kwh, 0) + " kWh", `${S.complete_days} complete days`],
-    ["Average per day", fmt(S.avg_daily_kwh) + " kWh", A.trends.vs_prev_pct != null ? `${pct(A.trends.vs_prev_pct)} last 30 days vs prior 30` : ""],
-    ["Always-on load", fmt(S.baseload_kw * 1000, 0) + " W", `${fmt(S.always_on_share_pct, 0)}% of usage`],
-    ["Peak demand", fmt(S.peak_kw, 2) + " kW", S.peak_at],
-    ["Cheapest plan", A.cheapest_plan, money(A.plan_totals[A.cheapest_plan]) + " electricity, all data"],
+    ["Total usage", fmt(O.total, 0) + " kWh", `${ovText()}`],
+    ["Average per day", fmt(O.avg) + " kWh", A.trends.vs_prev_pct != null ? `${pct(A.trends.vs_prev_pct)} last 30 days vs prior 30` : "complete days"],
+    ["Always-on load", fmt(O.base * 1000, 0) + " W", `${fmt(O.alwaysShare, 0)}% of usage`],
+    ["Peak demand", fmt(O.peak.v, 2) + " kW", O.peak.d ? `${O.peak.d} ${String(O.peak.h).padStart(2, "0")}:00` : ""],
+    ["Cheapest plan", best.name, `${money(P[best.id])} ${state.basis === "bill" ? "bill impact" : "electricity"} · ${ovText()}`],
   ];
-  if (S.exported_kwh) tiles.push(["Exported to grid", fmt(S.exported_kwh, 0) + " kWh", "generation"]);
+  if (S.exported_kwh && state.ovRange === "all") tiles.push(["Exported to grid", fmt(S.exported_kwh, 0) + " kWh", "generation"]);
   $("tiles").innerHTML = tiles.map(([l, v, n]) => `<div class="tile"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${esc(n)}</div></div>`).join("");
+  $("insights-sub").textContent = state.ovRange === "all" ? "" : "Based on all your data, not just the selected period";
   $("insights").innerHTML = A.insights.map(t => `<li>${esc(t)}</li>`).join("");
   renderProjection();
+  renderRecent();
   renderBills();
 
-  // daily
-  const ranges = [["30", "30 days"], ["90", "90 days"], ["365", "1 year"], ["0", "All"]].filter(([n]) => +n === 0 || +n < A.daily.length);
+  // daily: the selected period, optionally zoomed in to its last 30 or 90 days
+  const ranges = [["30", "Last 30 days"], ["90", "Last 90 days"], ["0", "Whole period"]].filter(([n]) => +n === 0 || +n < days.length);
+  if (!ranges.some(([n]) => +n === state.dailyRange)) state.dailyRange = 0;
   seg($("daily-range"), ranges, state.dailyRange, v => { state.dailyRange = +v; save(); drawDaily(); });
   drawDaily();
 
   // monthly stacked TOU
   const keys = [["off_peak", "--s1", "Off-peak"], ["mid_peak", "--s2", "Mid-peak"], ["on_peak", "--s3", "On-peak"]];
-  const data = A.monthly;
+  const data = O.monthly;
   const f = frame("ch-monthly", 270, 0, Math.max(...data.map(m => m.kwh)));
   const step = f.iw / data.length, bw = Math.min(30, step * 0.6);
   data.forEach((m, i) => {
@@ -302,77 +348,124 @@ function renderOverview() {
       keys.slice().reverse().map(([k, c, l]) => `${sw(css(c))}${l}: ${fmt(m.tou_kwh[k], 0)} kWh (${fmt(m.tou_kwh[k] / m.kwh * 100, 0)}%)`).join("<br>") +
       `<br><b>${fmt(m.kwh, 0)} kWh</b> · ${fmt(m.avg_daily_kwh)} kWh/day`); });
 
-  hourLines("ch-profile", [{label: "Weekdays", color: css("--s1"), values: A.profile.weekday},
-                           {label: "Weekends & holidays", color: css("--s2"), values: A.profile.off_day}]);
-  singleBars("ch-dow", A.by_dow.map(d => ({short: d.dow, long: d.dow})), A.by_dow.map(d => d.avg_kwh || 0),
+  hourLines("ch-profile", [{label: "Weekdays", color: css("--s1"), values: O.profile.weekday},
+                           {label: "Weekends & holidays", color: css("--s2"), values: O.profile.off_day}]);
+  singleBars("ch-dow", O.by_dow.map(d => ({short: d.dow, long: d.dow})), O.by_dow.map(d => d.avg_kwh || 0),
     {height: 222, color: css("--s1"), labelFmt: v => fmt(v), tipFmt: v => fmt(v, 2) + " kWh average"});
   drawHeat();
 
-  const u = A.unusual_days;
+  const u = A.unusual_days.filter(d => d.date >= first && d.date <= last);
   $("tb-unusual").innerHTML = u.length
     ? `<thead><tr><th>Day</th><th>kWh</th><th>Typical</th><th>Ratio</th></tr></thead><tbody>` +
       u.map(d => `<tr><td>${d.dow} ${dlabel(d.date)}</td><td>${fmt(d.kwh)}</td><td>${fmt(d.typical_kwh)}</td><td>${fmt(d.ratio)}×</td></tr>`).join("") + "</tbody>"
     : `<tbody><tr><td class="muted">None found.</td></tr></tbody>`;
   $("tb-top").innerHTML = `<thead><tr><th>Day</th><th>kWh</th></tr></thead><tbody>` +
-    A.top_days.map(d => `<tr><td>${d.dow} ${dlabel(d.date)}</td><td>${fmt(d.kwh)}</td></tr>`).join("") + "</tbody>";
+    O.top_days.map(d => `<tr><td>${d.dow} ${dlabel(d.date)}</td><td>${fmt(d.kwh)}</td></tr>`).join("") + "</tbody>";
 }
 // Last 3 bills (actual, from Green Button billing data) or, without bills, the last 3 full months (estimates).
 const dshort = s => { const [y, m, d] = s.split("-"); return `${MONTHS[+m - 1]} ${+d}`; };
+// How many bills (or months) to show: 3 as cards; 6 or 12 as a chart plus a table with expandable details.
+function billCountSeg(available) {
+  const opts = [3, 6, 12].filter((n, i) => i === 0 || available > [3, 6, 12][i - 1]);
+  if (!opts.includes(state.billCount)) state.billCount = opts.filter(n => n <= Math.max(3, available)).pop() || 3;
+  $("bl-count").hidden = opts.length < 2;
+  seg($("bl-count"), opts.map(n => [n, `Last ${n}`]), state.billCount, v => { state.billCount = +v; save(); hideTip(); renderBills(); });
+  return state.billCount;
+}
+// Grouped bars: one group per bill or month (oldest left), one bar per plan.
+function planBars(id, groups, {actual} = {}) {
+  const vals = groups.flatMap(g => PLANS.map(p => g.v[p.id]).filter(v => v != null));
+  const f = frame(id, 250, 0, Math.max(...vals, 1), v => "$" + fmt(v, 0));
+  const step = f.iw / groups.length, bw = Math.max(3, Math.min(16, (step * 0.78 - 4) / 3));
+  groups.forEach((g, i) => {
+    const x0 = f.m.l + i * step + (step - (bw * 3 + 4)) / 2;
+    PLANS.forEach((p, j) => { const v = g.v[p.id]; if (v == null) return;
+      el("path", {d: barPath(x0 + j * (bw + 2), f.y(0), f.y(v), bw, Math.min(4, bw / 2)), fill: css(p.color)}, f.svg); });
+  });
+  xLabels(f, groups.map(g => g.short), step, Math.ceil(groups.length / Math.max(1, Math.floor(f.iw / 64))));
+  hoverBands(f, groups.length, step, (ev, i) => { const g = groups[i], base = g.v[actual || state.current];
+    showTip(ev, `<b>${g.long}</b>${g.kwh != null ? ` · ${fmt(g.kwh, 0)} kWh` : ""}<br>` + PLANS.filter(p => g.v[p.id] != null).map(p =>
+      `${sw(css(p.color))}${p.name}${p.id === (actual || state.current) ? (actual ? " (billed)" : " (yours)") : ""}: <b>${money(g.v[p.id])}</b>` +
+      (p.id !== (actual || state.current) && base != null ? ` <span class="muted">${signedMoney(g.v[p.id] - base)}</span>` : "")).join("<br>")); });
+  return f;
+}
+function billCard(b) {
+  const elec = b.lines.filter(l => l.kind === "electricity");
+  const rows = [
+    [`Electricity (${planName(b.plan)})`, money(b.electricity)],
+    ...elec.map(l => [`${esc(l.label)}${l.dates ? ` <span class="muted">(${dshort(l.dates[0])}–${dshort(l.dates[1])})</span>` : ""}` +
+      `${l.kwh ? ` · ${fmt(l.kwh, 0)} kWh × ${cents(l.rate)}` : ""}`, money(l.amount), "sub"]),
+    ...b.lines.filter(l => !["electricity", "hst", "oer"].includes(l.kind)).map(l => [esc(l.label), money(l.amount)]),
+    [`HST (${fmt(b.hst_rate * 100, 0)}%)`, money(b.hst)],
+    [b.split_prices ? "Ontario Electricity Rebate" : `Ontario Electricity Rebate (${fmt(b.oer_rate * 100, 1)}%)`, "−" + money(b.oer)],
+    ["Total electricity", money(b.total), "total"],
+  ];
+  let alt = "";
+  if (b.plans) {
+    const best = PLANS.reduce((x, y) => b.plans[y.id].total < b.plans[x.id].total ? y : x).id;
+    alt = `<h3>Same usage on each plan</h3><table class="alt"><tbody>` + PLANS.map(p => {
+      const v = b.plans[p.id], mine = p.id === b.plan;
+      return `<tr><td>${sw(css(p.color))}<span class="${mine ? "cur" : ""}">${p.name}</span>${mine ? ' <span class="muted">(billed)</span>' : ""}${p.id === best ? ' <span class="badge best">✓ Cheapest</span>' : ""}</td>` +
+        `<td class="d">${money(v.total)}</td><td class="d">${mine ? "" : deltaSpan(v.vs_actual)}</td></tr>`;
+    }).join("") + "</tbody></table>";
+  } else {
+    alt = `<p class="due">Not enough hourly data for this billing period to compare plans.</p>`;
+  }
+  const due = b.other_on_bill != null
+    ? `<p class="due">Amount due on the bill: <b>${money(b.amount_due)}</b>, including ${money(b.other_on_bill)} of other charges (for example water/wastewater or a previous balance).</p>` : "";
+  return `<div class="bill"><div class="period">${dshort(b.start)} – ${dlabel(b.end)}</div>
+    <div class="meta">${b.days} days · ${fmt(b.kwh, 0)} kWh</div>
+    <div class="big">${money(b.total)}</div>
+    <table><tbody>${rows.map(([l, v, cls]) => `<tr class="${cls || ""}"><td>${l}</td><td>${v}</td></tr>`).join("")}</tbody></table>
+    ${due}${alt}</div>`;
+}
+let billOpen = null;   // start date of the bill whose details are open in the table
 function renderBills() {
   const B = A.billing, grid = $("bl-grid");
   $("bl-basis").hidden = !!B;
   if (B && B.bills.length) {
-    const bills = B.bills.slice(-3).reverse();
+    const n = billCountSeg(B.bills.length);
+    const bills = B.bills.slice(-n).reverse();
+    const many = n > 3 && bills.length > 3;
     $("bl-title").textContent = bills.length > 1 ? `Your last ${bills.length} bills` : "Your last bill";
-    $("bl-sub").textContent = "Electricity charges from your utility's billing data, with what the same usage would have cost on the other plans";
-    grid.innerHTML = bills.map(b => {
-      const elec = b.lines.filter(l => l.kind === "electricity");
-      const rows = [
-        [`Electricity (${planName(b.plan)})`, money(b.electricity)],
-        ...elec.map(l => [`${esc(l.label)}${l.dates ? ` <span class="muted">(${dshort(l.dates[0])}–${dshort(l.dates[1])})</span>` : ""}` +
-          `${l.kwh ? ` · ${fmt(l.kwh, 0)} kWh × ${cents(l.rate)}` : ""}`, money(l.amount), "sub"]),
-        ...b.lines.filter(l => !["electricity", "hst", "oer"].includes(l.kind)).map(l => [esc(l.label), money(l.amount)]),
-        [`HST (${fmt(b.hst_rate * 100, 0)}%)`, money(b.hst)],
-        [b.split_prices ? "Ontario Electricity Rebate" : `Ontario Electricity Rebate (${fmt(b.oer_rate * 100, 1)}%)`, "−" + money(b.oer)],
-        ["Total electricity", money(b.total), "total"],
-      ];
-      let alt = "";
-      if (b.plans) {
-        const best = PLANS.reduce((x, y) => b.plans[y.id].total < b.plans[x.id].total ? y : x).id;
-        alt = `<h3>Same usage on each plan</h3><table class="alt"><tbody>` + PLANS.map(p => {
-          const v = b.plans[p.id], mine = p.id === b.plan;
-          return `<tr><td>${sw(css(p.color))}<span class="${mine ? "cur" : ""}">${p.name}</span>${mine ? ' <span class="muted">(billed)</span>' : ""}${p.id === best ? ' <span class="badge best">✓ Cheapest</span>' : ""}</td>` +
-            `<td class="d">${money(v.total)}</td><td class="d">${mine ? "" : deltaSpan(v.vs_actual)}</td></tr>`;
-        }).join("") + "</tbody></table>";
-      } else {
-        alt = `<p class="due">Not enough hourly data for this billing period to compare plans.</p>`;
-      }
-      const due = b.other_on_bill != null
-        ? `<p class="due">Amount due on the bill: <b>${money(b.amount_due)}</b>, including ${money(b.other_on_bill)} of other charges (for example water/wastewater or a previous balance).</p>` : "";
-      return `<div class="bill"><div class="period">${dshort(b.start)} – ${dlabel(b.end)}</div>
-        <div class="meta">${b.days} days · ${fmt(b.kwh, 0)} kWh</div>
-        <div class="big">${money(b.total)}</div>
-        <table><tbody>${rows.map(([l, v, cls]) => `<tr class="${cls || ""}"><td>${l}</td><td>${v}</td></tr>`).join("")}</tbody></table>
-        ${due}${alt}</div>`;
-    }).join("");
-    const withPlans = B.bills.filter(b => b.plans);
+    $("bl-sub").textContent = many
+      ? "Electricity charges from your utility's billing data, and what the same usage would have cost on the other plans. Open a bill for its full breakdown."
+      : "Electricity charges from your utility's billing data, with what the same usage would have cost on the other plans";
+    $("bl-many").hidden = !many;
+    grid.hidden = many;
+    if (many) renderBillTable(B, bills); else grid.innerHTML = bills.map(billCard).join("");
+    const withPlans = bills.filter(b => b.plans);
     if (withPlans.length) {
       const tot = id => sum(withPlans.map(b => b.plans[id].total)), base = tot(B.plan);
       const others = PLANS.filter(p => p.id !== B.plan).map(p => `${p.name} ${money(tot(p.id))} (${signedMoney(tot(p.id) - base)})`);
       const errs = withPlans.map(b => Math.abs(b.estimate_error_pct || 0));
-      $("bl-note").textContent = `Over your last ${withPlans.length} bills you paid ${money(base)} for electricity on ${planName(B.plan)}; ` +
+      $("bl-note").textContent = `Over ${withPlans.length === 1 ? "this bill" : `these ${withPlans.length} bills`} you paid ${money(base)} for electricity on ${planName(B.plan)}; ` +
         `the same usage would have cost ${others.join(" or ")}. Alternatives keep the billed delivery and regulatory charges and recalculate HST and the rebate; ` +
-        `the electricity part is priced hour by hour (our estimate of your billed electricity charge was within ${fmt(Math.max(...errs), 1)}% on every bill).`;
+        `the electricity part is priced hour by hour (our estimate of your billed electricity charge was within ${fmt(Math.max(...errs), 1)}% on every bill).` +
+        (withPlans.length < bills.length ? ` ${bills.length - withPlans.length} bill(s) without enough hourly data aren't compared.` : "");
     } else $("bl-note").textContent = "";
     return;
   }
-  // No bills: last 3 full calendar months, estimated
+  // No bills: the last full calendar months, estimated
   seg($("bl-basis"), [["commodity", "Electricity charge"], ["bill", "Bill impact (HST, OER)"]], state.basis, v => { state.basis = v; save(); rerender(); });
-  const P = price(DAYS), months = P.months.filter(m => m.days >= m.dim).slice(-3).reverse();
-  $("bl-title").textContent = "Your last 3 months";
+  const P = price(DAYS), full = P.months.filter(m => m.days >= m.dim);
+  const n = billCountSeg(full.length), months = full.slice(-n).reverse(), cur = state.current;
+  const many = n > 3 && months.length > 3;
+  $("bl-title").textContent = months.length > 1 ? `Your last ${months.length} months` : "Your last month";
   $("bl-sub").textContent = "Estimated from your hourly usage and the Ontario prices in effect";
-  const cur = state.current;
-  grid.innerHTML = months.map(m => {
+  $("bl-many").hidden = !many;
+  grid.hidden = many;
+  if (many) {
+    $("bl-legend").innerHTML = PLANS.map(p => `<span style="--c:${css(p.color)}">${p.name}${p.id === cur ? " (your plan)" : ""}</span>`).join("");
+    planBars("ch-bills", months.slice().reverse().map(m => ({short: mshort(m.key), long: mlabel(m.key), kwh: m.kwh,
+      v: Object.fromEntries(PLANS.map(p => [p.id, m[p.id]]))})));
+    $("tb-bills").innerHTML = `<thead><tr><th style="text-align:left">Month</th><th>kWh</th>${PLANS.map(p => `<th>${p.name}${p.id === cur ? " (yours)" : ""}</th>`).join("")}<th>Cheapest</th></tr></thead><tbody>` +
+      months.map(m => { const best = PLANS.reduce((x, y) => m[y.id] < m[x.id] ? y : x);
+        return `<tr><td class="when"><b>${mlabel(m.key)}</b></td><td>${fmt(m.kwh, 0)}</td>${PLANS.map(p => `<td>${money(m[p.id])}${p.id === cur ? "" : `<br>${deltaSpan(m[p.id] - m[cur])}`}</td>`).join("")}` +
+          `<td>${best.name}</td></tr>`; }).join("") +
+      `<tr class="total"><td class="when"><b>Total</b></td><td><b>${fmt(sum(months.map(m => m.kwh)), 0)}</b></td>${PLANS.map(p => `<td><b>${money(sum(months.map(m => m[p.id])))}</b></td>`).join("")}<td></td></tr></tbody>`;
+  }
+  if (!many) grid.innerHTML = months.map(m => {
     const best = PLANS.reduce((x, y) => m[y.id] < m[x.id] ? y : x).id;
     return `<div class="bill"><div class="period">${mlabel(m.key)}</div><div class="meta">${m.days} days · ${fmt(m.kwh, 0)} kWh</div>
       <div class="big">${money(m[cur])}</div><div class="meta">${planName(cur)}, ${state.basis === "bill" ? "with HST and the rebate" : "electricity charge"}</div>
@@ -382,6 +475,273 @@ function renderBills() {
   }).join("") || `<p class="muted">Not enough data for a full month yet.</p>`;
   $("bl-note").textContent = (SERVER ? "To see your actual bills with delivery, regulatory, HST and rebate lines, upload a Green Button file with “Billing Data” ticked, or turn on automatic download. " : "") +
     "Delivery and regulatory charges are the same on every plan, so they're left out of these estimates.";
+}
+function renderBillTable(B, bills) {   // bills: newest first
+  const actual = B.plan;
+  $("bl-legend").innerHTML = PLANS.map(p => `<span style="--c:${css(p.color)}">${p.name}${p.id === actual ? " (billed)" : ""}</span>`).join("");
+  planBars("ch-bills", bills.slice().reverse().map(b => ({short: mshort(b.end.slice(0, 7)), long: `${dshort(b.start)} – ${dlabel(b.end)}`, kwh: b.kwh,
+    v: Object.fromEntries(PLANS.map(p => [p.id, p.id === b.plan ? b.total : b.plans ? b.plans[p.id].total : null]))})), {actual});
+  const alts = PLANS.filter(p => p.id !== actual);
+  const head = `<thead><tr><th style="text-align:left">Billing period</th><th>kWh</th><th>Electricity</th><th>Delivery</th><th>Regulatory</th>` +
+    `<th>HST</th><th>Rebate</th><th>Total</th>${alts.map(p => `<th>On ${p.name}</th>`).join("")}<th></th></tr></thead>`;
+  const sumOf = f => sum(bills.map(f));
+  const withPlans = bills.filter(b => b.plans);
+  const rows = bills.map(b => {
+    const open = billOpen === b.start;
+    const due = b.other_on_bill != null ? `<br><span class="muted">due ${money(b.amount_due)} incl. other charges</span>` : "";
+    return `<tr class="${open ? "open" : ""}"><td class="when"><b>${dshort(b.start)} – ${dlabel(b.end)}</b><br><span class="muted">${b.days} days</span></td>` +
+      `<td>${fmt(b.kwh, 0)}</td><td>${money(b.electricity)}</td><td>${money(b.delivery)}</td><td>${money(b.regulatory)}</td>` +
+      `<td>${money(b.hst)}</td><td>−${money(b.oer)}</td><td><b>${money(b.total)}</b>${due}</td>` +
+      alts.map(p => `<td>${b.plans ? `${money(b.plans[p.id].total)}<br>${deltaSpan(b.plans[p.id].vs_actual)}` : '<span class="muted">–</span>'}</td>`).join("") +
+      `<td><button class="btn small" type="button" data-bill="${b.start}" aria-expanded="${open}">${open ? "Hide" : "Details"}</button></td></tr>` +
+      (open ? `<tr class="detail"><td colspan="${9 + alts.length}">${billCard(b)}</td></tr>` : "");
+  }).join("");
+  const total = `<tr class="total"><td class="when"><b>Total</b></td><td><b>${fmt(sumOf(b => b.kwh || 0), 0)}</b></td>` +
+    ["electricity", "delivery", "regulatory", "hst"].map(k => `<td><b>${money(sumOf(b => b[k]))}</b></td>`).join("") +
+    `<td><b>−${money(sumOf(b => b.oer))}</b></td><td><b>${money(sumOf(b => b.total))}</b></td>` +
+    alts.map(p => { const t = sum(withPlans.map(b => b.plans[p.id].total)), base = sum(withPlans.map(b => b.total));
+      return `<td><b>${withPlans.length ? money(t) : "–"}</b>${withPlans.length ? `<br>${deltaSpan(t - base)}` : ""}</td>`; }).join("") + "<td></td></tr>";
+  $("tb-bills").innerHTML = head + "<tbody>" + rows + total + "</tbody>";
+  $("tb-bills").querySelectorAll("[data-bill]").forEach(btn => btn.onclick = () => {
+    billOpen = billOpen === btn.dataset.bill ? null : btn.dataset.bill; renderBillTable(B, bills);
+    if (billOpen) $("tb-bills").querySelector("tr.detail").scrollIntoView({behavior: "smooth", block: "nearest"}); });
+}
+
+// ---- power draw over the newest 48 or 72 hours, at the finest detail stored (hourly for Alectra),
+// against what's usual for that hour and the always-on load
+const PERIOD_NAME = {o: "Off-peak", m: "Mid-peak", p: "On-peak", u: "Ultra-low overnight", w: "Weekend off-peak"};
+const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function extraHint(kw) {
+  if (kw < 1) return "a space heater on low, dishwasher, kettle or microwave, or a fridge/freezer defrost";
+  if (kw < 2) return "a space heater, an oven, or a dishwasher or washer heating water";
+  if (kw < 3.5) return "an oven and stovetop together, a clothes dryer, or electric heating";
+  if (kw < 6) return "a clothes dryer, an electric water heater, or electric baseboard heating or a furnace";
+  return "EV charging, a hot tub heater, or electric heating running hard";
+}
+function renderRecent() {
+  const R = D.recent, card = $("rc-card");
+  card.hidden = !R || !R.points.length;
+  if (card.hidden) return;
+  const opts = [[48, "48 hours"], [72, "72 hours"]];
+  const hrs = [48, 72].includes(state.rcHours) ? state.rcHours : 48;
+  seg($("rc-hours"), opts.map(([v, l]) => [String(v), l]), String(hrs), v => { state.rcHours = +v; save(); hideTip(); renderRecent(); });
+  // window: the newest `hrs` hours of readings
+  const toMs = t => Date.UTC(+t.slice(0, 4), +t.slice(5, 7) - 1, +t.slice(8, 10), +t.slice(11, 13), +t.slice(14, 16));
+  const endMs = toMs(R.end), fromMs = endMs - hrs * 3600e3;
+  const dayOf = new Map(DAYS.map(d => [d.d, d]));
+  const pts = R.points.filter(p => toMs(p[0]) >= fromMs).map(([t, mins, kwh]) => {
+    const day = dayOf.get(t.slice(0, 10)), h = +t.slice(11, 13);
+    return {t, d: t.slice(0, 10), h, mins, kwh, kw: kwh / (mins / 60), day,
+      period: day ? (state.current === "ulo" ? day.u[h] : day.t[h]) : null};
+  });
+  if (!pts.length) { card.hidden = true; return; }
+
+  // usual: median kW in that hour on the same kind of day (weekday vs weekend/holiday), over the 4 weeks before the window
+  const first = pts[0].d, prior = DAYS.filter(d => d.c && d.d < first).slice(-28);
+  const median = a => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+  const usual = [0, 1].map(w => Array.from({length: 24}, (_, h) => median(prior.filter(d => d.w === w).map(d => d.k[h]))));
+  pts.forEach(p => { const w = p.day ? p.day.w : 0; p.usual = usual[w][p.h] ?? usual[1 - w][p.h]; });
+  const base = A.summary.baseload_kw || 0;
+
+  // cost of each reading on the current plan (electricity charge)
+  const cur = state.current;
+  pts.forEach(p => { if (!p.day) return; const s = SCHED[p.day.s];
+    const rate = cur === "ulo" ? s.ulo[p.day.u[p.h]] : cur === "tiered" ? s.tiered.tier1 : s.tou[p.day.t[p.h]];
+    p.cost = p.kwh * rate; });
+
+  const total = sum(pts.map(p => p.kwh)), hoursCovered = sum(pts.map(p => p.mins)) / 60;
+  const usualTot = sum(pts.map(p => p.usual != null ? p.usual * p.mins / 60 : 0));
+  const peak = pts.reduce((a, b) => b.kw > a.kw ? b : a), low = pts.reduce((a, b) => b.kw < a.kw ? b : a);
+  const when = (p, withEnd) => { const [y, m, d] = p.d.split("-").map(Number), dow = WEEKDAY[new Date(y, m - 1, d).getDay()];
+    const hh = p.t.slice(11, 16); const e = withEnd ? new Date(Date.UTC(2000, 0, 1, p.h, +p.t.slice(14, 16) + p.mins)) : null;
+    return `${dow} ${MONTHS[m - 1]} ${d}, ${hh}` + (e ? `–${String(e.getUTCHours()).padStart(2, "0")}:${String(e.getUTCMinutes()).padStart(2, "0")}` : ""); };
+  const detail = R.interval_minutes >= 60 ? "hourly readings, the finest detail your utility provides" : `${R.interval_minutes}-minute readings`;
+  $("rc-title").textContent = `Power draw, last ${hrs} hours`;
+  $("rc-sub").textContent = `${when(pts[0])} to ${when(pts[pts.length - 1], true)} (your latest reading) · ${detail}. Each bar is the average draw in kW over that ${R.interval_minutes >= 60 ? "hour" : "interval"}.`;
+  const costTot = sum(pts.map(p => p.cost || 0));
+  $("rc-stats").innerHTML = [
+    ["Used", `${fmt(total, 1)} kWh`, usualTot ? `<span class="delta ${total > usualTot ? "up" : "down"}">${pct((total / usualTot - 1) * 100)}</span> vs usual for these hours (${fmt(usualTot, 0)} kWh)` : ""],
+    ["Average draw", `${fmt(total / hoursCovered, 2)} kW`, `${money(costTot)} on ${planName(cur)} (electricity charge)`],
+    ["Highest", `${fmt(peak.kw, 2)} kW`, esc(when(peak, true))],
+    ["Lowest", `${fmt(low.kw * 1000, 0)} W`, `${esc(when(low, true))} · always-on is about ${fmt(base * 1000, 0)} W`],
+  ].map(([l, v, n]) => `<div><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></div>`).join("");
+
+  // chart: bars coloured by price period, a stepped "usual" line and the always-on level
+  const periods = cur === "tiered" ? [] : [...new Set(pts.map(p => p.period))].filter(Boolean);
+  const pcol = {o: css("--s1"), u: css("--s1"), w: css("--s1"), m: css("--s2"), p: css("--s3")};
+  const order = ["u", "w", "o", "m", "p"].filter(k => periods.includes(k));
+  const cUsual = css("--text-secondary"), cBase = css("--axis");
+  $("rc-legend").innerHTML = (cur === "tiered" ? `<span style="--c:var(--s1)">Draw (kW)</span>`
+    : order.map(k => `<span style="--c:${pcol[k]}">${PERIOD_NAME[k]}</span>`).join("")) +
+    `<span class="dash" style="--c:${cUsual}">Usual for that hour</span><span class="dash" style="--c:${cBase}">Always-on</span>`;
+  const f = frame("ch-recent", 260, 0, Math.max(...pts.map(p => Math.max(p.kw, p.usual || 0)), base, 0.5), v => fmt(v, v && v < 1 ? 1 : 0) + " kW");
+  const step = f.iw / pts.length, bw = Math.max(1, Math.min(18, step - 2));
+  // day boundaries
+  pts.forEach((p, i) => { if (p.h !== 0 || +p.t.slice(14, 16) !== 0 || i === 0) return;
+    const x = f.m.l + i * step; el("line", {x1: x, x2: x, y1: f.m.t, y2: f.y(0), stroke: css("--grid")}, f.svg); });
+  pts.forEach((p, i) => { const x = f.m.l + i * step + (step - bw) / 2;
+    el("path", {d: barPath(x, f.y(0), f.y(p.kw), bw, Math.min(3, bw / 2)), fill: cur === "tiered" ? css("--s1") : pcol[p.period] || css("--s1")}, f.svg); });
+  let dU = "";
+  pts.forEach((p, i) => { if (p.usual == null) return; const x0 = f.m.l + i * step, y = f.y(p.usual).toFixed(1);
+    dU += (dU ? "L" : "M") + `${x0.toFixed(1)},${y}H${(x0 + step).toFixed(1)}`; });
+  if (dU) el("path", {d: dU, fill: "none", stroke: cUsual, "stroke-width": 1.5, "stroke-dasharray": "4 3"}, f.svg);
+  if (base) {
+    el("line", {x1: f.m.l, x2: f.m.l + f.iw, y1: f.y(base), y2: f.y(base), stroke: cBase, "stroke-width": 1.5, "stroke-dasharray": "2 3"}, f.svg);
+  }
+  // x labels: each day at midnight, and noon
+  pts.forEach((p, i) => { const mm = +p.t.slice(14, 16); if (mm !== 0 || (p.h !== 0 && p.h !== 12)) return;
+    const [y, m, d] = p.d.split("-").map(Number);
+    el("text", {x: f.m.l + i * step, y: f.H - 8, "text-anchor": i === 0 ? "start" : "middle"}, f.svg).textContent =
+      p.h === 0 ? `${WEEKDAY[new Date(y, m - 1, d).getDay()]} ${MONTHS[m - 1]} ${d}` : "noon"; });
+  hoverBands(f, pts.length, step, (ev, i) => { const p = pts[i];
+    let h = `<b>${esc(when(p, true))}</b>${p.period && cur !== "tiered" ? ` <span class="muted">· ${PERIOD_NAME[p.period]}</span>` : ""}`;
+    h += `<br>${sw(cur === "tiered" ? css("--s1") : pcol[p.period] || css("--s1"))}Draw: <b>${fmt(p.kw, 2)} kW</b> <span class="muted">(${fmt(p.kwh, 2)} kWh)</span>`;
+    if (p.usual != null) { const dx = p.kw - p.usual;
+      h += `<br><span class="sw" style="background:${cUsual}"></span>Usual: ${fmt(p.usual, 2)} kW <span class="muted">(${dx >= 0 ? "+" : "−"}${fmt(Math.abs(dx), 2)} kW)</span>`; }
+    h += `<br><span class="sw" style="background:${cBase}"></span>Always-on: ${fmt(base, 2)} kW`;
+    if (p.cost != null) h += `<br><span class="muted">${money(p.cost)} on ${planName(cur)}</span>`;
+    showTip(ev, h); });
+
+  // runs of hours well above usual: the likeliest times something big was on
+  const THRESH = 0.5, runs = [];
+  let run = null;
+  pts.forEach(p => { const ex = p.usual != null ? p.kw - p.usual : 0;
+    if (ex >= THRESH) { if (!run) runs.push(run = []); run.push({...p, ex}); } else run = null; });
+  const rows = runs.map(r => ({start: r[0], end: r[r.length - 1], hours: sum(r.map(p => p.mins)) / 60,
+      kw: sum(r.map(p => p.kwh)) / (sum(r.map(p => p.mins)) / 60), usual: sum(r.map(p => p.usual * p.mins / 60)) / (sum(r.map(p => p.mins)) / 60),
+      extra: sum(r.map(p => p.ex * p.mins / 60)), cost: sum(r.map(p => (p.cost || 0) * p.ex / p.kw)), peak: Math.max(...r.map(p => p.kw)),
+      peakEx: Math.max(...r.map(p => p.ex))}))
+    .sort((a, b) => b.extra - a.extra).slice(0, 6);
+  $("tb-recent").innerHTML = rows.length
+    ? `<thead><tr><th style="text-align:left">When</th><th>Hours</th><th>Average draw</th><th>Usual</th><th>Extra</th><th style="text-align:left">About the draw of</th></tr></thead><tbody>` +
+      rows.map(r => { const ex = r.kw - r.usual;
+        const endTxt = when(r.end, true), endTime = endTxt.split("–")[1];
+        const span = r.start === r.end ? endTxt : r.start.d === r.end.d
+          ? `${when(r.start)}–${endTime}` : `${when(r.start)} – ${endTxt.split(", ")[0]}, ${endTime}`;
+        return `<tr><td style="text-align:left">${esc(span)}</td><td>${fmt(r.hours, r.hours % 1 ? 1 : 0)}</td>` +
+          `<td>${fmt(r.kw, 2)} kW${r.peak > r.kw * 1.15 ? ` <span class="muted">(up to ${fmt(r.peak, 1)})</span>` : ""}</td><td>${fmt(r.usual, 2)} kW</td><td><b>+${fmt(ex, 1)} kW</b> <span class="muted">· ${fmt(r.extra, 1)} kWh · ${money(r.cost)}</span></td>` +
+          `<td style="text-align:left" class="muted">${esc(extraHint(r.peakEx))}</td></tr>`; }).join("") + "</tbody>"
+    : `<tbody><tr><td class="muted" style="text-align:left">Nothing stood out: every ${R.interval_minutes >= 60 ? "hour" : "interval"} was within ${THRESH} kW of what's usual for it.</td></tr></tbody>`;
+  $("rc-note").textContent = `"Usual" is the median draw in the same hour on the same kind of day (weekday, or weekend/holiday) over the ${prior.length} complete days before this window. ` +
+    `Rows list stretches at least ${THRESH} kW above usual, biggest extra energy first; "about the draw of" gives common appliances the size of the stretch's biggest extra draw, as a hint only, since the meter can't tell appliances apart. ` +
+    `Readings usually arrive a day or so late, so the newest hours may be missing.`;
+}
+
+// ---- forecasting models (computed in forecast.py): chart, seasonal outlook and comparison table
+const FC_SHORT = {recent: "Recent level", snaive: "Seasonal naive", harmonic: "Harmonic", arima: "ARIMA", sarima: "SARIMA", holt: "Holt-Winters", ensemble: "Average of all"};
+const FC_SEASONS = [["Winter", [12, 1, 2]], ["Spring", [3, 4, 5]], ["Summer", [6, 7, 8]], ["Fall", [9, 10, 11]]];
+function renderForecasts() {
+  const F = A.forecasts, card = $("fc-card"), avail = F ? F.models.filter(m => m.available) : [];
+  card.hidden = !avail.length;
+  $("fc-empty").hidden = !!avail.length;
+  if (!avail.length) {
+    $("fc-empty-msg").textContent = "Forecasts need at least 60 complete days of readings; the seasonal models need more than a year. Upload more history to see them.";
+    return;
+  }
+  if (!avail.some(m => m.id === state.fcModel)) state.fcModel = F.best && avail.some(m => m.id === F.best) ? F.best : avail[0].id;
+  const M = F.models.find(m => m.id === state.fcModel);
+  seg($("fc-model"), avail.map(m => [m.id, FC_SHORT[m.id] + (m.id === F.best ? " ✓" : "")]), state.fcModel,
+    v => { state.fcModel = v; save(); hideTip(); renderForecasts(); });
+  const best = F.models.find(m => m.id === F.best);
+  $("fc-sub").textContent = `${avail.filter(m => m.id !== "ensemble").length} models${avail.some(m => m.id === "ensemble") ? ", and their average," : ""} forecast your usage for ${mlabel(F.current)} and the next 12 months. Each was tested on ` +
+    `${F.backtest_months.length} recent months, forecasting each from only the data before it` +
+    (best ? `; on your data ${best.name} has been the most accurate (✓).` : ".");
+
+  // chart: last 12 complete months as actual vs what the model forecast for them a month ahead (grouped),
+  // the month in progress (actual so far + forecast), then the forecasts ahead
+  const hist = F.history.filter(h => h.complete).slice(-12);
+  const fut = M.months || [];
+  const curF = M.current_kwh;
+  const pastBy = new Map((M.past || []).map(p => [p.month, p.kwh]));
+  const cats = [...hist.map(h => ({key: h.month, actual: h.kwh, back: pastBy.has(h.month) ? pastBy.get(h.month) : null, past: true})),
+    {key: F.current, actual: F.actual_so_far, fc: curF != null ? Math.max(0, curF - F.actual_so_far) : null, current: true},
+    ...fut.map(f => ({key: f.month, fc: f.kwh}))];
+  const lastYear = key => { const [y, m] = key.split("-"); const h = F.history.find(x => x.month === `${+y - 1}-${m}` && x.complete); return h ? h.kwh : null; };
+  const cA = css("--s1"), cF = css("--s2");
+  const backs = cats.filter(c => c.back != null), nBack = backs.length;
+  const backErr = nBack ? sum(backs.map(c => Math.abs(c.back / c.actual - 1) * 100)) / nBack : null;
+  $("fc-legend").innerHTML = `<span style="--c:${cA}">Actual</span><span style="--c:${cF}">Forecast: ${esc(M.name)}</span>`;
+  $("fc-chart-note").textContent = nBack
+    ? `Past months show what ${M.name} forecast for each one using only the data before it` +
+      (M.id === "recent" ? ` (from the same day of the month as today, as it only forecasts the month in progress)` : "") +
+      `, next to what you actually used. Over those ${nBack} months it was off by ±${fmt(backErr, 1)}% on average ` +
+      `(the table ranks models on the last ${F.backtest_months.length} only). ${nBack < hist.length ? `Months without a forecast bar had too little history before them for this model. ` : ""}` +
+      `Hover a month for the difference.`
+    : `${M.name} couldn't be back-tested on the months shown.`;
+  const f = frame("ch-fc", 280, 0, Math.max(...cats.map(c => Math.max((c.actual || 0) + (c.fc || 0), c.back || 0)), 1), v => fmt(v, 0));
+  const step = f.iw / cats.length, bw = Math.max(3, Math.min(26, step * 0.66)), half = Math.max(2, (bw - 2) / 2);
+  cats.forEach((c, i) => {
+    const x = f.m.l + i * step + (step - bw) / 2, a = c.actual || 0, b = c.fc || 0;
+    if (c.past) {
+      el("path", {d: barPath(x, f.y(0), f.y(a), half, Math.min(4, half / 2)), fill: cA}, f.svg);
+      if (c.back != null) el("path", {d: barPath(x + half + 2, f.y(0), f.y(c.back), half, Math.min(4, half / 2)), fill: cF}, f.svg);
+      return;
+    }
+    if (a > 0) el("path", {d: b > 0 ? `M${x},${f.y(0)}V${f.y(a)}h${bw}V${f.y(0)}Z` : barPath(x, f.y(0), f.y(a), bw), fill: cA}, f.svg);
+    if (b > 0) el("path", {d: barPath(x, f.y(a) - (a > 0 ? 2 : 0), f.y(a + b), bw), fill: cF}, f.svg);
+  });
+  // divider between the back-tested past and the forecast ahead
+  const xd = f.m.l + hist.length * step;
+  el("line", {x1: xd, x2: xd, y1: f.m.t, y2: f.y(0), stroke: css("--axis"), "stroke-dasharray": "3 3"}, f.svg);
+  el("text", {x: xd - 6, y: f.m.t + 10, "text-anchor": "end", class: "val"}, f.svg).textContent = "← Back-test";
+  el("text", {x: xd + 6, y: f.m.t + 10, class: "val"}, f.svg).textContent = "Forecast →";
+  xLabels(f, cats.map(c => mshort(c.key)), step, Math.ceil(cats.length / Math.max(1, Math.floor(f.iw / 56))));
+  hoverBands(f, cats.length, step, (ev, i) => { const c = cats[i], ly = lastYear(c.key);
+    let h = `<b>${mlabel(c.key)}</b>`;
+    if (c.current) h += ` <span class="muted">(in progress)</span><br>${sw(cA)}So far: ${fmt(c.actual, 0)} kWh (${F.days_so_far} days)` +
+      (curF != null ? `<br>${sw(cF)}${esc(FC_SHORT[M.id])} projection: <b>${fmt(curF, 0)} kWh</b>` : "");
+    else if (c.actual != null) h += `<br>${sw(cA)}Actual: <b>${fmt(c.actual, 0)} kWh</b>`;
+    if (c.past) {
+      h += c.back != null
+        ? `<br>${sw(cF)}${esc(FC_SHORT[M.id])} forecast: <b>${fmt(c.back, 0)} kWh</b> <span class="muted">(${c.back >= c.actual ? "+" : ""}${fmt((c.back / c.actual - 1) * 100, 0)}%)</span>`
+        : `<br><span class="muted">No ${esc(FC_SHORT[M.id])} forecast (too little history before it)</span>`;
+      const others = avail.filter(m => m.id !== M.id && (m.past || []).some(p => p.month === c.key));
+      if (others.length) h += `<br><span class="muted">Other models: ` + others.map(m => { const v = m.past.find(p => p.month === c.key).kwh;
+        return `${FC_SHORT[m.id]} ${v >= c.actual ? "+" : ""}${fmt((v / c.actual - 1) * 100, 0)}%`; }).join(" · ") + `</span>`;
+    }
+    if (c.fc != null && !c.current) h += `<br>` + avail.filter(m => (m.months || []).some(x => x.month === c.key)).map(m =>
+      `${m.id === M.id ? sw(cF) : '<span class="sw"></span>'}${FC_SHORT[m.id]}: ${m.id === M.id ? "<b>" : ""}${fmt(m.months.find(x => x.month === c.key).kwh, 0)} kWh${m.id === M.id ? "</b>" : ""}`).join("<br>");
+    if (c.current) h += avail.filter(m => m.id !== M.id && m.current_kwh != null).map(m => `<br><span class="sw"></span>${FC_SHORT[m.id]}: ${fmt(m.current_kwh, 0)} kWh`).join("");
+    if (ly != null && !c.past) h += `<br><span class="muted">Same month last year: ${fmt(ly, 0)} kWh</span>`;
+    showTip(ev, h); });
+
+  // seasonal outlook for the selected model: seasons fully inside the forecast, against the same season last year
+  const byMonth = new Map([[F.current, curF], ...fut.map(x => [x.month, x.kwh])]);
+  const actualBy = new Map(F.history.filter(h => h.complete).map(h => [h.month, h.kwh]));
+  const tiles = [];
+  for (let y = +F.current.slice(0, 4) - 1; y <= +F.current.slice(0, 4) + 1; y++) for (const [name, ms] of FC_SEASONS) {
+    const keys = ms.map(m => `${m === 12 ? y : y + 1}-${String(m).padStart(2, "0")}`);
+    if (name !== "Winter") keys.forEach((k, i) => keys[i] = `${y + 1}-${k.slice(5)}`);
+    if (!keys.every(k => byMonth.get(k) != null)) continue;
+    const tot = sum(keys.map(k => byMonth.get(k)));
+    const prevKeys = keys.map(k => `${+k.slice(0, 4) - 1}-${k.slice(5)}`);
+    const prev = prevKeys.every(k => actualBy.has(k)) ? sum(prevKeys.map(k => actualBy.get(k))) : null;
+    const label = name === "Winter" ? `Winter ${keys[0].slice(0, 4)}–${keys[2].slice(2, 4)}` : `${name} ${keys[0].slice(0, 4)}`;
+    tiles.push([label, `${fmt(tot, 0)} kWh`, `${fmt(tot / 3, 0)} kWh a month` + (prev ? ` · ${pct((tot / prev - 1) * 100)} vs last year (${fmt(prev, 0)})` : "")]);
+  }
+  $("fc-season-model").textContent = `(${M.name})`;
+  $("fc-seasons").innerHTML = tiles.length ? tiles.map(([l, v, n]) => `<div><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="note">${esc(n)}</div></div>`).join("")
+    : `<p class="muted">${esc(M.name)} only forecasts the month in progress; pick another model for the seasons ahead.</p>`;
+
+  // comparison table
+  const next = fut[0] ? fut[0].month : null;
+  $("tb-fc").innerHTML = `<thead><tr><th style="text-align:left">Model</th><th>${mshort(F.current)} (projected)</th>${next ? `<th>${mshort(next)}</th>` : ""}` +
+    `<th>Next 12 months</th><th>Average error</th><th style="text-align:left">Test months (forecast vs actual)</th></tr></thead><tbody>` +
+    F.models.map(m => {
+      const about = `<span class="muted">${esc(m.about)}</span>`;
+      if (!m.available) return `<tr class="na"><td class="model"><b>${esc(m.name)}</b>${about}</td><td colspan="${next ? 5 : 4}" style="text-align:left">${esc(m.reason || "Not available")}</td></tr>`;
+      const n12 = m.months && m.months.length >= 12 ? sum(m.months.slice(0, 12).map(x => x.kwh)) : null;
+      const nx = next && m.months ? m.months.find(x => x.month === next) : null;
+      const bt = m.backtest;
+      return `<tr class="${m.id === M.id ? "sel" : ""}"><td class="model"><b>${esc(m.name)}</b>${m.id === F.best ? ' <span class="badge best">✓ Most accurate</span>' : ""}${about}</td>` +
+        `<td>${fmt(m.current_kwh, 0)} kWh</td>${next ? `<td>${nx ? fmt(nx.kwh, 0) + " kWh" : "–"}</td>` : ""}<td>${n12 != null ? fmt(n12, 0) + " kWh" : "–"}</td>` +
+        `<td>${bt.mape != null ? `±${fmt(bt.mape, 1)}%` : "–"}</td>` +
+        `<td class="errs">${bt.errors.map(e => `${mshort(e.month)} ${e.pct > 0 ? "+" : ""}${fmt(e.pct, 0)}%`).join(" · ") || "–"}</td></tr>`;
+    }).join("") + "</tbody>";
+  $("fc-note").textContent = `Average error is the mean absolute difference between each test month's forecast and what you actually used ` +
+    `(${F.backtest_months.map(mshort).join(", ")}); + means the model forecast too much. The Overview projection takes its month total from ` +
+    `Seasonal ARIMA when it can run (otherwise Recent level + last year's change) and spreads it over the days and hours using your recent pattern, ` +
+    `so each plan can be priced; these models forecast kWh only. Forecasts can't know the weather: an unusually cold or hot month will differ from all of them.`;
 }
 
 // Month in progress: actual days so far plus a forecast for the rest (computed in analytics.py).
@@ -450,8 +810,12 @@ function renderProjection() {
   hit.addEventListener("mouseleave", () => { hideTip(); cross.setAttribute("opacity", 0); });
 
   const drift = P.seasonal_drift_pct ? ` adjusted ${pct(P.seasonal_drift_pct)} for how your usage changed over the same weeks last year` : "";
-  $("pj-note").textContent = `Forecast: your last 3 weeks' average weekday (${fmt(P.recent_weekday_kwh)} kWh) and weekend/holiday ` +
-    `(${fmt(P.recent_offday_kwh)} kWh) usage${drift ? "," + drift : ""}, priced hour by hour.` +
+  const how = P.method === "sarima"
+    ? `Forecast: Seasonal ARIMA, fitted to your monthly usage, expects ${fmt(P.sarima_daily_kwh)} kWh a day for ${mname}. That total is spread over the remaining ` +
+      `days and hours using your last 3 weeks' weekday and weekend/holiday pattern, then priced hour by hour.`
+    : `Forecast: your last 3 weeks' average weekday (${fmt(P.recent_weekday_kwh)} kWh) and weekend/holiday ` +
+      `(${fmt(P.recent_offday_kwh)} kWh) usage${drift ? "," + drift : ""}, priced hour by hour. Seasonal ARIMA takes over once you have 15 complete months in a row.`;
+  $("pj-note").textContent = how +
     (P.backtest_median_error_pct != null ? ` Tested on ${P.backtest_months} past months from the same day of the month, it was off by ` +
       `${fmt(P.backtest_median_error_pct, 0)}% in a typical month; the likely range covers 80% of those outcomes.` : "") +
     ` Tiered: the first ${fmt(P.tier_threshold, 0)} kWh are at the lower price. ${basisNote()}`;
@@ -471,7 +835,9 @@ function renderProjection() {
 function drawDaily() {
   const all = A.daily.map((d, i, a) => { const w = a.slice(Math.max(0, i - 6), i + 1).filter(x => x.complete);
     return {...d, avg: w.length >= 4 ? sum(w.map(x => x.kwh)) / w.length : null}; });
-  const data = state.dailyRange ? all.slice(-state.dailyRange) : all;
+  const days = ovDays(), from = days[0].d, to = days[days.length - 1].d;
+  const inPeriod = all.filter(d => d.date >= from && d.date <= to);
+  const data = state.dailyRange ? inPeriod.slice(-state.dailyRange) : inPeriod;
   const f = frame("ch-daily", 260, 0, Math.max(...data.map(d => d.kwh)));
   const step = f.iw / data.length, bw = Math.min(24, Math.max(1, step - 2));
   data.forEach((d, i) => { const x = f.m.l + i * step + (step - bw) / 2;
@@ -496,25 +862,26 @@ function drawDaily() {
 }
 function drawHeat() {
   const box = $("ch-heat"); box.innerHTML = "";
-  const n = DAYS.length, W = Math.max(280, box.clientWidth), m = {l: 64, r: 6, t: 4, b: 22};
+  const HD = ovDays();
+  const n = HD.length, W = Math.max(280, box.clientWidth), m = {l: 64, r: 6, t: 4, b: 22};
   const cw = (W - m.l - m.r) / 24, ch = Math.max(1.5, Math.min(10, 560 / n)), H = m.t + ch * n + m.b;
   const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, height: H}, box);
-  const all = DAYS.flatMap(d => d.k).filter(v => v > 0).sort((a, b) => a - b);
+  const all = HD.flatMap(d => d.k).filter(v => v > 0).sort((a, b) => a - b);
   const vmax = all.length ? all[Math.floor(all.length * 0.98)] : 1;
   const steps = ["--seq-0", "--seq-1", "--seq-2", "--seq-3", "--seq-4", "--seq-5", "--seq-6"].map(css);
   const color = v => steps[Math.min(steps.length - 1, Math.round(v / vmax * (steps.length - 1)))];
   const g = el("g", {}, svg);
-  DAYS.forEach((d, i) => d.k.forEach((v, h) => el("rect", {x: (m.l + h * cw).toFixed(1), y: (m.t + i * ch).toFixed(1),
+  HD.forEach((d, i) => d.k.forEach((v, h) => el("rect", {x: (m.l + h * cw).toFixed(1), y: (m.t + i * ch).toFixed(1),
     width: (cw - (cw > 8 ? 1 : 0)).toFixed(1), height: (ch - (ch > 4 ? 1 : 0)).toFixed(1), fill: color(v)}, g)));
   let lastM = "", lastY = -1e9;
-  DAYS.forEach((d, i) => { const mo = d.d.slice(0, 7); if (mo === lastM) return; lastM = mo; const y = m.t + i * ch;
+  HD.forEach((d, i) => { const mo = d.d.slice(0, 7); if (mo === lastM) return; lastM = mo; const y = m.t + i * ch;
     if (y - lastY > 13) { el("text", {x: m.l - 6, y: y + 9, "text-anchor": "end"}, svg).textContent = mlabel(mo); lastY = y; } });
   for (const h of [0, 3, 6, 9, 12, 15, 18, 21]) el("text", {x: m.l + h * cw + cw / 2, y: H - 6, "text-anchor": "middle"}, svg).textContent = hlabel(h).replace(" ", "");
   const hit = el("rect", {x: m.l, y: m.t, width: 24 * cw, height: ch * n, fill: "transparent"}, svg);
   hit.addEventListener("mousemove", ev => { const r = svg.getBoundingClientRect(), sx = W / r.width;
     const h = Math.floor(((ev.clientX - r.left) * sx - m.l) / cw), i = Math.floor(((ev.clientY - r.top) * sx - m.t) / ch);
     if (h < 0 || h > 23 || i < 0 || i >= n) return hideTip();
-    showTip(ev, `<b>${dlabel(DAYS[i].d)}</b>, ${hlabel(h)}<br>${fmt(DAYS[i].k[h], 2)} kWh`); });
+    showTip(ev, `<b>${dlabel(HD[i].d)}</b>, ${hlabel(h)}<br>${fmt(HD[i].k[h], 2)} kWh`); });
   hit.addEventListener("mouseleave", hideTip);
   $("heat-legend").innerHTML = "<span class='muted'>kWh per hour</span>" + steps.map((c, i) =>
     `<span style="--c:${c}">${i === 0 ? "0" : i === steps.length - 1 ? fmt(vmax, 1) + "+" : ""}</span>`).join("");
@@ -758,6 +1125,10 @@ function renderShiftControls() {
     html += `<div class="rl">${label}</div>` + arr.map((p, h) => { const bg = shade(p);
       return `<div class="pcell" style="background:${bg};color:${ink(bg)}" title="${hlabel(h)}: ${cents(p)}/kWh">${fmt(p * 100, 0)}</div>`; }).join("");
   }
+  // kWh in each hour on an average day the shift applies to (filled in by updateShift)
+  for (const [row, label] of [["before", "Before kWh"], ["after", "After kWh"]]) {
+    html += `<div class="rl">${label}</div>` + Array.from({length: 24}, (_, h) => `<div class="kcell" data-k="${row}" data-h="${h}"></div>`).join("");
+  }
   const grid = $("sh-grid"); grid.innerHTML = html;
   const toggle = (cell, on) => {
     const row = cell.dataset.row, other = row === "from" ? "to" : "from", h = +cell.dataset.h;
@@ -772,8 +1143,14 @@ function renderShiftControls() {
     cell.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(cell, !cell.classList.contains("on")); paintGrid(); updateShift(); } });
   });
   // amount
-  seg($("sh-mode"), [["pct", "% of usage"], ["kwh", "kWh per day"]], cfg.mode, v => { state.shift.mode = v; state.shift.preset = "custom"; save(); renderShiftAmount(); updateShift(); });
+  seg($("sh-mode"), [["pct", "% of movable usage"], ["kwh", "kWh per day"]], cfg.mode, v => { state.shift.mode = v; state.shift.preset = "custom"; save(); renderShiftAmount(); updateShift(); });
   seg($("sh-days"), [["weekdays", "Weekdays"], ["all", "Every day"]], cfg.days, v => { state.shift.days = v; state.shift.preset = "custom"; save(); updateShift(); });
+  const bi = $("sh-base");
+  bi.value = baseW();
+  bi.oninput = () => { const v = Math.round(+bi.value);
+    if (bi.value !== "" && v >= 0 && v <= 5000) { state.shift.base_w = v === measuredBaseW() ? null : v; updateShift(); } };
+  bi.onchange = () => { bi.value = baseW(); save(); };
+  $("sh-base-reset").onclick = () => { state.shift.base_w = null; bi.value = baseW(); save(); updateShift(); };
   renderShiftAmount();
   bindShared();
 }
@@ -791,10 +1168,89 @@ function renderShiftAmount() {
     state.shift.preset = "custom"; paintPresets(); updateShift(); };
   r.onchange = save;
 }
-function renderShift() { renderShiftControls(); updateShift(); }
+
+// ---- appliance guide (Shift what-if page). Typical figures for Ontario homes; actual use varies
+// with the model, household and season. `ex` is the kWh used in the savings example.
+const APPLIANCES = [
+  {group: "Big and easy to move: the best savings"},
+  {name: "Electric vehicle (Level 2 charger)", power: "7–11 kW while charging", use: "≈ 0.18 kWh per km; 40 km a day ≈ 7 kWh",
+   ex: 7, exLabel: "a day (40 km)", move: "yes", days: "all",
+   how: "Schedule charging in the car or charger app to start at 11 pm (ULO) or 7 pm (TOU). Usually the single biggest saving in a home that has one."},
+  {name: "Pool pump, hot tub heater", power: "Pump 1–2 kW; hot tub heater 4–6 kW", use: "8–15 kWh a day in season",
+   ex: 10, exLabel: "a day", move: "yes", days: "all",
+   how: "Set the pump or heater timer to overnight hours. Pumps only need to run so many hours a day, not at any particular time."},
+  {name: "Electric water heater (tank)", power: "3–4.5 kW elements", use: "8–12 kWh a day for a family",
+   ex: 6, exLabel: "a day", move: "yes", days: "all",
+   how: "A timer or smart controller heats the tank overnight; a full tank usually lasts through the evening peak. (Many Ontario homes have a gas or rented water heater: then this doesn't apply.)"},
+  {name: "Clothes dryer (electric)", power: "3–5 kW", use: "2.5–4 kWh per load",
+   ex: 3, exLabel: "per load", move: "yes", days: "weekdays",
+   how: "Use the delay-start button, or dry in the evening after 7 pm, overnight or on weekends. Line-drying saves the whole amount."},
+  {name: "Dishwasher", power: "1.2–2 kW (mostly heating water)", use: "1–1.5 kWh per cycle",
+   ex: 1.2, exLabel: "per cycle", move: "yes", days: "weekdays",
+   how: "Most have a 2–8 hour delay start: load it after dinner and let it run overnight. Skip the heated dry."},
+  {name: "Washing machine", power: "0.5 kW (more for hot washes)", use: "0.3–0.5 kWh per cold load; 2–3 kWh hot with an electric water heater",
+   ex: 0.5, exLabel: "per cold load", move: "yes", days: "weekdays",
+   how: "Delay start or wash on weekends, and wash cold: heating the water is most of the energy."},
+  {group: "Big, but only partly movable"},
+  {name: "Electric heating (baseboards, furnace, heat pump)", power: "5–20 kW", use: "30–100 kWh a day in cold weather",
+   ex: 10, exLabel: "a cold day, pre-heating", move: "partly", days: "weekdays",
+   how: "A smart thermostat can warm the house before the peak (before 7 am and 4 pm) and set back 2–3 °C during it. Heat pumps and well-insulated homes coast through best."},
+  {name: "Central air conditioning", power: "2–4 kW while running", use: "15–30 kWh on a hot day",
+   ex: 5, exLabel: "a hot day, pre-cooling", move: "partly", days: "weekdays",
+   how: "Pre-cool in the morning, then raise the setpoint 2–3 °C for the peak (summer TOU 11 am–5 pm, ULO 4–9 pm on weekdays). Close blinds on sunny sides."},
+  {name: "Dehumidifier", power: "0.3–0.7 kW", use: "5–10 kWh a day if it runs all the time",
+   ex: 3, exLabel: "a day", move: "partly", days: "all",
+   how: "Humidity changes slowly: a timer that runs it mostly overnight keeps the basement just as dry."},
+  {name: "Oven, cooktop", power: "2–3 kW", use: "1–2.5 kWh per meal",
+   ex: 2, exLabel: "per meal", move: "rarely", days: "weekdays",
+   how: "Meals happen when they happen. Batch-cook on weekends, or use the microwave, slow cooker or air fryer, which use far less."},
+  {group: "Not worth moving"},
+  {name: "Fridge, freezer", power: "100–200 W, cycling", use: "1–2 kWh a day each",
+   move: "no", how: "Part of your always-on load: it runs every hour and can't be shifted. An old second fridge or garage freezer can use 2–4 kWh a day; retiring it saves more than any shifting."},
+  {name: "Lights, TV, computers, network gear, standby", power: "Tens of watts each", use: "Small, but adds up around the clock",
+   move: "no", how: "Not worth moving. LED bulbs, and smart plugs that cut standby power, lower the always-on load instead."},
+  {name: "Kettle, microwave, toaster, hair dryer", power: "1–2 kW", use: "0.05–0.2 kWh per use",
+   move: "no", how: "High power but only for minutes, so the cost per use is a cent or two on any plan."},
+  {name: "Phone, laptop, e-bike and tool chargers", power: "Under 0.5 kW", use: "0.01–1 kWh per charge",
+   move: "no", how: "Easy to charge overnight, but the saving is pennies."},
+];
+function renderAppliances() {
+  const s = SCHED[SCHED.length - 1];
+  const touGap = s.tou.p - s.tou.o, uloGap = s.ulo.p - s.ulo.u, touMid = s.tou.m - s.tou.o;
+  $("sh-appl-sub").textContent = `The energy that's worth moving comes from appliances that use a lot and don't care when they run. ` +
+    `Each kWh moved out of the peak into the cheapest hours saves ${cents(touGap)} on Time-of-Use ` +
+    `(${cents(s.tou.p)} on-peak → ${cents(s.tou.o)} off-peak) and ${cents(uloGap)} on Ultra-Low Overnight ` +
+    `(${cents(s.ulo.p)} → ${cents(s.ulo.u)}), at prices from ${dlabel(s.effective)}, before HST and the rebate.`;
+  $("sh-appl-periods").innerHTML = [
+    ["Time-of-Use, winter (Nov–Apr)", "On-peak 7–11 am and 5–7 pm on weekdays; mid-peak 11 am–5 pm; off-peak 7 pm–7 am, weekends and holidays."],
+    ["Time-of-Use, summer (May–Oct)", "On-peak 11 am–5 pm on weekdays; mid-peak 7–11 am and 5–7 pm; off-peak 7 pm–7 am, weekends and holidays."],
+    ["Ultra-Low Overnight (all year)", "Ultra-low 11 pm–7 am every day; on-peak 4–9 pm on weekdays; weekends 7 am–11 pm are off-peak; the rest is mid-peak."],
+  ].map(([t, d]) => `<div><b>${t}</b>${d}</div>`).join("");
+  const badge = m => ({yes: '<span class="badge on">Move it</span>', partly: '<span class="badge">Partly</span>',
+    rarely: '<span class="badge">Rarely practical</span>', no: '<span class="badge">Leave it</span>'}[m]);
+  $("tb-appl").innerHTML = `<thead><tr><th>Appliance</th><th>Power</th><th>Typical use</th><th>Worth moving?</th>` +
+    `<th class="num">Saving if moved<br>off the peak</th><th>How</th></tr></thead><tbody>` +
+    APPLIANCES.map((a, i) => a.group ? `<tr class="group"><td colspan="6">${a.group}</td></tr>` :
+      `<tr><td><b>${a.name}</b></td><td>${a.power}</td><td>${a.use}</td><td>${badge(a.move)}</td>` +
+      `<td class="num">${a.ex ? `${fmt(a.ex, a.ex % 1 ? 1 : 0)} kWh ${a.exLabel}:<br>TOU ${money(a.ex * touGap)} · ULO ${money(a.ex * uloGap)}` : "–"}</td>` +
+      `<td class="how">${a.how}${a.ex ? `<br><button class="btn small" type="button" data-appl="${i}">Try ${fmt(a.ex, a.ex % 1 ? 1 : 0)} kWh/day in the calculator</button>` : ""}</td></tr>`).join("") + "</tbody>";
+  $("tb-appl").querySelectorAll("[data-appl]").forEach(b => b.onclick = () => {
+    const a = APPLIANCES[+b.dataset.appl];
+    state.shift = {...state.shift, preset: "custom", mode: "kwh", kwh: Math.min(20, a.ex), days: a.days || "weekdays"};
+    if (!state.shift.from.length || !state.shift.to.length) Object.assign(state.shift, {from: [...PRESETS[0].from], to: [...PRESETS[0].to]});
+    save(); renderShift(); $("sh-headline").scrollIntoView({behavior: "smooth", block: "center"});
+  });
+  $("sh-appl-link").onclick = e => { e.preventDefault(); $("sh-appl").scrollIntoView({behavior: "smooth", block: "start"}); };
+  $("sh-appl-note").textContent = `Savings are for moving that energy from the most expensive hours to the cheapest on each plan; ` +
+    `moving out of TOU mid-peak instead saves ${cents(touMid)} per kWh. Tiered prices don't depend on the time of day, so shifting saves nothing on Tiered. ` +
+    `Figures are typical for Ontario homes: check the label or manual of your own appliances. Your always-on load (${fmt(baseW(), 0)} W) is shown in step 2.`;
+}
+function renderShift() { renderShiftControls(); updateShift(); renderAppliances(); }
 function updateShift() {
   const cfg = shiftConfig(), c = state.shift;
-  $("sh-amount-label").textContent = c.mode === "pct" ? `${c.pct}% of the usage in the "from" hours` : `${fmt(c.kwh)} kWh per day (or all the "from" usage, if less)`;
+  $("sh-amount-label").textContent = c.mode === "pct" ? `${c.pct}% of the movable usage in the "from" hours`
+    : `${fmt(c.kwh)} kWh per day (or all the movable "from" usage, if less)`;
+  $("sh-base-reset").hidden = state.shift.base_w == null;
   const days = rangeDays(), before = price(days), sh = shifter(cfg), after = price(days, sh), st = sh.stats();
   const cur = state.current, nMonths = Math.max(1, days.length / 30.44);
   const saving = id => before[id] - after[id];
@@ -831,17 +1287,49 @@ function updateShift() {
   // profiles on the days the shift applies to
   const applies = days.filter(d => d.c && (cfg.days === "all" || !d.w));
   const avg = (fn) => Array.from({length: 24}, (_, h) => applies.length ? sum(applies.map(d => fn(d)[h])) / applies.length : null);
-  const sh2 = shifter(cfg);
+  const sh2 = shifter(cfg), beforeH = avg(d => d.k), afterH = avg(sh2);
   hourLines("ch-shift-profile", [
-    {label: "Before", color: css("--text-secondary"), values: avg(d => d.k), dash: "5 4"},
-    {label: "After shift", color: css("--s3"), values: avg(sh2)},
+    {label: "Before", color: css("--text-secondary"), values: beforeH, dash: "5 4"},
+    {label: "After shift", color: css("--s3"), values: afterH},
+    {label: "Always-on", color: css("--axis"), values: Array(24).fill(cfg.base), dash: "2 4"},
   ], {bands: [{hours: cfg.from, color: css("--from")}, {hours: cfg.to, color: css("--to")}]});
+  renderShiftKwh(cfg, applies, beforeH, afterH, st);
 
   $("sh-monthly-sub").textContent = `${planName(cur)}: savings per month (negative = costs more). ${state.basis === "bill" ? "Estimated bill impact." : "Electricity charge."}`;
   const am = new Map(after.months.map(m => [m.key, m]));
   singleBars("ch-shift-monthly", before.months.map(m => ({short: mshort(m.key), long: mlabel(m.key) + (m.days < m.dim ? ` (${m.days} days)` : "")})),
     before.months.map(m => m[cur] - am.get(m.key)[cur]),
     {height: 222, color: css("--s3"), yFmt: v => "$" + fmt(v, Math.abs(v) < 10 && v % 1 ? 1 : 0), tipFmt: v => `${v >= 0 ? "Saves" : "Costs"} ${money(Math.abs(v))}`, labelFmt: v => money(v, Math.abs(v) >= 10 ? 0 : 2)});
+}
+
+// Before/after kWh per hour in the grid, and the totals for the "from" and "to" hours.
+function renderShiftKwh(cfg, applies, beforeH, afterH, st) {
+  const ok = applies.length > 0, d1 = v => v == null ? "" : fmt(v, v >= 10 ? 0 : 1);
+  $("sh-grid").querySelectorAll(".kcell").forEach(cell => {
+    const h = +cell.dataset.h, b = beforeH[h], a = afterH[h], v = cell.dataset.k === "before" ? b : a;
+    cell.textContent = ok ? d1(v) : "";
+    const ch = ok && cell.dataset.k === "after" && Math.abs(a - b) >= 0.005;
+    cell.className = "kcell" + (ch ? (a < b ? " down" : " up") : "");
+    cell.title = ok ? `${hlabel(h)}: ${fmt(b, 2)} kWh before, ${fmt(a, 2)} kWh after` +
+      (cfg.from.includes(h) ? ` (${fmt(Math.min(b, cfg.base), 2)} kWh of it always-on)` : "") : "";
+  });
+  const W = baseW(), dayWord = cfg.days === "weekdays" ? "weekday" : "day";
+  if (!ok || !cfg.from.length || !cfg.to.length) {
+    $("sh-kwh").innerHTML = ""; $("sh-kwh-note").textContent = ""; return;
+  }
+  const tot = (arr, hours) => sum(hours.map(h => arr[h]));
+  const fromB = tot(beforeH, cfg.from), fromA = tot(afterH, cfg.from), toB = tot(beforeH, cfg.to), toA = tot(afterH, cfg.to);
+  const always = sum(cfg.from.map(h => Math.min(beforeH[h], cfg.base)));
+  const movable = Math.max(0, fromB - always), moved = fromB - fromA;
+  const arrow = (a, b) => `${fmt(a, 1)} → ${fmt(b, 1)} kWh`;
+  $("sh-kwh").innerHTML = [
+    [`“From” hours (${hoursText(cfg.from)})`, arrow(fromB, fromA), `${fmt(always, 1)} kWh always-on stays · ${fmt(movable, 1)} kWh movable`],
+    ["Moved", `${fmt(moved, 1)} kWh`, movable > 0 ? `${fmt(moved / movable * 100, 0)}% of the movable usage · ${fmt(st.moved, 0)} kWh over ${rangeText()}` : "nothing movable in these hours"],
+    [`“To” hours (${hoursText(cfg.to)})`, arrow(toB, toA), `+${fmt(moved / cfg.to.length, 2)} kWh in each hour`],
+    ["Always-on load", `${fmt(W, 0)} W`, `${fmt(W * 24 / 1000, 1)} kWh a day that can't move${state.shift.base_w == null ? " (measured)" : " (your figure)"}`],
+  ].map(([l, v, n]) => `<div><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="note">${esc(n)}</div></div>`).join("");
+  $("sh-kwh-note").textContent = `Average ${dayWord} over ${rangeText()} (${applies.length} days). ` +
+    `Always-on usage (fridge, freezer, network gear, standby) runs every hour, so only the usage above ${fmt(W, 0)} W in each “from” hour can move.`;
 }
 
 // =====================================================================  DATA
@@ -868,6 +1356,20 @@ function renderData() {
 
 // =====================================================================  server: accounts and uploads
 let SERVER = false, ME = null, EMPTY = false;
+// Site title and subtitle (set by an administrator); shown in the header and the browser tab.
+let SITE = {title: "Home Energy", subtitle: "Green Button"};
+function applySite(site) {
+  if (site && site.title) SITE = {title: site.title, subtitle: site.subtitle || ""};
+  $("brand-title").textContent = SITE.title;
+  document.title = SITE.title;
+  brandSub();
+}
+function brandSub() {
+  const last = D && !EMPTY && DAYS && DAYS.length ? `data to ${dlabel(DAYS[DAYS.length - 1].d)}` : "";
+  const text = SITE.subtitle ? [SITE.subtitle, last].filter(Boolean).join(" · ") : last.charAt(0).toUpperCase() + last.slice(1);
+  $("brand-sub").textContent = text;
+  $("brand-sub").hidden = !text;
+}
 async function api(path, {method = "GET", json, form} = {}) {
   const opt = {method, credentials: "same-origin", headers: {}};
   if (method !== "GET") opt.headers["X-GB"] = "1";
@@ -973,29 +1475,108 @@ async function logout() {
   showAuth("login");
 }
 
+// ---- loading screen: real progress while the server builds the dashboard and the data downloads
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const LOAD_STEPS = [["signin", "Signed in"], ["build", "Preparing your dashboard"], ["download", "Downloading your data"], ["draw", "Drawing your charts"]];
+const bytes = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
+const loader = {
+  start() {
+    const L = $("loading");
+    L.hidden = false; L.className = "loader";
+    L.innerHTML = `<div class="ld-card" role="status" aria-live="polite"><h2>Loading your energy data</h2>
+      <div class="ld-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="ld-bar"><div id="ld-fill"></div></div>
+      <div class="ld-pct"><span id="ld-pct">0%</span><span id="ld-time"></span></div>
+      <ol class="ld-steps">${LOAD_STEPS.map(([k, l]) => `<li id="ld-${k}"><span class="ld-icon" aria-hidden="true"></span><div><b>${l}</b><small id="ld-${k}-note"></small></div></li>`).join("")}</ol></div>`;
+    this.t0 = performance.now(); this.pct = 0; this.on = true;
+    clearInterval(this.timer);
+    this.timer = setInterval(() => { const t = $("ld-time"); if (!t) return this.stop();
+      t.textContent = `${Math.floor((performance.now() - this.t0) / 1000)} s`; }, 500);
+    this.step("signin", "done", ME ? ME.username : "");
+    this.set(5);
+  },
+  step(k, st, note) { if (!this.on) return; const li = $("ld-" + k); if (!li) return;
+    li.className = st; if (note != null) $(`ld-${k}-note`).textContent = note; },
+  set(p) { if (!this.on) return; this.pct = Math.max(this.pct, Math.min(100, p)); const f = $("ld-fill"); if (!f) return;
+    f.style.width = this.pct + "%"; $("ld-pct").textContent = Math.round(this.pct) + "%"; $("ld-bar").setAttribute("aria-valuenow", Math.round(this.pct)); },
+  stop() { clearInterval(this.timer); this.on = false; },
+};
+
+// /api/data with progress: while the server (re)builds the dashboard, poll how far it has got;
+// then count the bytes as they arrive (X-GB-Size is the uncompressed size).
+async function fetchData() {
+  loader.step("build", "active", "Checking for new readings…");
+  let polling = true, built = false;
+  const t0 = performance.now();
+  (async () => {
+    await sleep(300);
+    while (polling) {
+      try {
+        const p = await api("api/data/progress");
+        if (polling && p.building) { built = true; loader.step("build", "active", `${p.step}…`); loader.set(5 + p.pct * 0.55); }
+      } catch { /* the main request reports errors */ }
+      await sleep(600);
+    }
+  })();
+  let res;
+  try { res = await fetch("api/data", {credentials: "same-origin"}); }
+  catch { throw Object.assign(new Error("Can't reach the server. Check your connection."), {status: 0}); }
+  finally { polling = false; }
+  if (!res.ok) {
+    let data = {}; try { data = await res.json(); } catch { /* not JSON */ }
+    if (res.status === 401) showAuth("login", "Your session ended. Please log in again.");
+    throw Object.assign(new Error(data.error || `Request failed (${res.status}).`), {status: res.status, data});
+  }
+  const secs = (performance.now() - t0) / 1000;
+  loader.step("build", "done", built ? `Updated with your latest readings (${secs.toFixed(0)} s)` : "Already up to date");
+  loader.set(60);
+  const total = +res.headers.get("X-GB-Size") || 0;
+  loader.step("download", "active", total ? `0 of ${bytes(total)}` : "");
+  if (!res.body || !res.body.getReader) return res.json();
+  const reader = res.body.getReader(), chunks = [];
+  let got = 0;
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    loader.step("download", "active", total ? `${bytes(got)} of ${bytes(total)}` : bytes(got));
+    if (total) loader.set(60 + 35 * Math.min(1, got / total));
+  }
+  const all = new Uint8Array(got);
+  let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  loader.step("download", "done", bytes(got)); loader.set(95);
+  return JSON.parse(new TextDecoder().decode(all));
+}
+
 // ---- after login: load this user's dashboard
 async function enterApp() {
   loadState("gb-state-v1:" + ME.username);
   state.current = ME.current_plan || "tou";
   $("user-name").textContent = ME.username; $("user-link").hidden = false;
-  $("auth").hidden = true; $("loading").hidden = false; $("loading").textContent = "Loading your energy data…";
-  await loadData();
+  $("auth").hidden = true;
+  loader.start();
+  try {
+    await loadData();
+    loader.step("draw", "active", "");
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r)));  // let the screen show this step
+    route();
+    loader.step("draw", "done"); loader.set(100);
+  } finally { loader.stop(); }
   $("loading").hidden = true;
-  route();
 }
 async function loadData() {
-  const d = await api("api/data");
+  const d = await fetchData();
   EMPTY = !!d.empty;
   document.querySelectorAll(".tabs a").forEach(a => a.hidden = (EMPTY && !a.hasAttribute("data-server")) ||
     (a.hasAttribute("data-admin") && !ME.is_admin));
   $("tabs").hidden = false;
-  if (EMPTY) { D = A = null; $("brand-sub").textContent = "Green Button"; $("foot").textContent = ""; return; }
+  if (EMPTY) { D = A = null; brandSub(); $("foot").textContent = ""; return; }
   start(d);
 }
 function start(d) {
   D = d; A = D.analysis; DAYS = D.days; MONTHS_META = D.months; SCHED = D.schedules;
   if (!state.current || !PLANS.some(p => p.id === state.current)) state.current = D.current_plan || "tou";
-  $("brand-sub").textContent = `Green Button · data to ${dlabel(DAYS[DAYS.length - 1].d)}`;
+  brandSub();
   $("foot").textContent = `Built ${D.generated} from Green Button data. Prices: Ontario Energy Board Regulated Price Plan; check oeb.ca for current rates. Estimates only, not a bill.`;
 }
 
@@ -1201,6 +1782,9 @@ async function renderAdmin() {
   $("ad-inv-open").hidden = !code;
   $("ad-code").textContent = code || ""; $("ad-link").textContent = signupLink();
   $("ad-inv-off").hidden = !code;
+  // site name
+  const sf = $("ad-site-form");
+  if (![sf.site_title, sf.site_subtitle].includes(document.activeElement)) { sf.site_title.value = ADM.site.title; sf.site_subtitle.value = ADM.site.subtitle; }
   // users
   const us = ADM.users, nb = us.filter(x => x.blocked).length;
   $("ad-users-sub").textContent = `${us.length} account${us.length === 1 ? "" : "s"}` + (nb ? ` · ${nb} blocked` : "") +
@@ -1273,6 +1857,15 @@ function bindAdmin() {
   $("ad-inv-new").onclick = () => admInvite("new");
   $("ad-inv-off").onclick = () => confirm("Close sign-ups? Existing accounts aren't affected.") && admInvite("off");
   $("ad-inv-form").onsubmit = ev => { ev.preventDefault(); admInvite("set", ev.target.code.value.trim()); };
+  const saveSite = async (title, subtitle) => {
+    if (!title.trim()) return msg("ad-site-msg", "Enter a title.");
+    try { const r = await api("api/admin/site", {method: "POST", json: {title, subtitle}});
+      applySite(r.site); ADM.site = r.site; const f = $("ad-site-form"); f.site_title.value = r.site.title; f.site_subtitle.value = r.site.subtitle;
+      msg("ad-site-msg", "Saved. Everyone sees the new name the next time they load the page.", "ok"); }
+    catch (e) { msg("ad-site-msg", e.message); }
+  };
+  $("ad-site-form").onsubmit = ev => { ev.preventDefault(); saveSite(ev.target.site_title.value, ev.target.site_subtitle.value); };
+  $("ad-site-reset").onclick = () => saveSite(ADM.site_default.title, ADM.site_default.subtitle);
   $("ad-u-close").onclick = () => { admSel = null; renderAdmin(); };
   const who = () => ADM.users.find(u => u.id === admSel);
   $("ad-u-reset").onclick = () => confirm(`Reset ${who().username}'s password? They'll be logged out everywhere and must choose a new one at their next login.`) &&
@@ -1306,7 +1899,7 @@ function bindAdmin() {
 }
 
 // =====================================================================  routing, theme, boot
-const PAGES = {overview: renderOverview, seasons: renderSeasons, plans: renderPlans, shift: renderShift, data: renderData,
+const PAGES = {overview: renderOverview, forecast: renderForecasts, seasons: renderSeasons, plans: renderPlans, shift: renderShift, data: renderData,
   upload: renderUpload, account: renderAccount, admin: renderAdmin};
 const SERVER_PAGES = new Set(["upload", "account", "admin"]);
 let page = "overview";
@@ -1338,7 +1931,7 @@ async function boot() {
   addEventListener("hashchange", route);
   let t; addEventListener("resize", () => { clearTimeout(t); t = setTimeout(redraw, 150); });
   if (window.GB_DATA) {  // standalone report: data inlined, no server
-    loadState("gb-state-v1"); start(window.GB_DATA);
+    loadState("gb-state-v1"); start(window.GB_DATA); applySite(window.GB_DATA.site);
     $("loading").hidden = true; $("tabs").hidden = false;
     document.querySelectorAll(".tabs a[data-server]").forEach(a => a.hidden = true);
     return route();
@@ -1349,13 +1942,14 @@ async function boot() {
   bindUpload(); bindAccount(); bindAuto(); bindAdmin();
   try {
     const me = await api("api/me");
+    applySite(me.site);
     canSignup = !!me.signup;
     if (!me.user) return showAuth("login");
     ME = me.user;
     if (ME.must_change_password) return showAuth("change");
     await enterApp();
   } catch (e) {
-    if (e.status !== 401) $("loading").textContent = e.message;
+    if (e.status !== 401) { loader.stop(); $("loading").hidden = false; $("loading").className = "empty"; $("loading").textContent = e.message; }
   }
 }
 boot();

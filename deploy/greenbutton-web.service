@@ -19,6 +19,21 @@ ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+# Resource caps: a flood of requests or a huge upload can slow the app, not the whole server.
+MemoryMax=1500M
+TasksMax=64
+LimitNOFILE=4096
 __RW_PATHS__
 
 [Install]

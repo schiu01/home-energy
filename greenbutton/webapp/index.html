@@ -15,10 +15,11 @@
     <div class="topbar-inner">
       <a class="brand" href="#overview">
         <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--s1)"/><path d="M18 4 8 18h7l-2 10 11-15h-7z" fill="#fff"/></svg>
-        <span><b>Home Energy</b><small id="brand-sub">Green Button</small></span>
+        <span><b id="brand-title">Home Energy</b><small id="brand-sub">Green Button</small></span>
       </a>
       <nav class="tabs" role="tablist" id="tabs" hidden>
         <a href="#overview" data-tab="overview">Overview</a>
+        <a href="#forecast" data-tab="forecast">Forecasts</a>
         <a href="#seasons" data-tab="seasons">Seasons</a>
         <a href="#plans" data-tab="plans">Plan what-if</a>
         <a href="#shift" data-tab="shift">Shift what-if</a>
@@ -65,6 +66,7 @@
     <section class="page" id="page-overview" hidden>
       <div class="page-head">
         <div><h1>Overview</h1><p class="sub" id="period"></p></div>
+        <div class="seg" id="ov-range" aria-label="Period"></div>
       </div>
       <div class="tiles" id="tiles"></div>
       <div class="card" id="pj-card" hidden>
@@ -76,17 +78,35 @@
         <div class="legend" id="pj-legend"></div>
         <div class="chart" id="ch-proj"></div>
         <p class="sub" id="pj-note"></p>
+        <p class="sub"><a href="#forecast">Compare all forecasting models →</a></p>
       </div>
       <div class="plan-cards" id="pj-plans" hidden></div>
+      <div class="card" id="rc-card" hidden>
+        <div class="card-head">
+          <div><h2 id="rc-title">Power draw, last 48 hours</h2><p class="sub" id="rc-sub"></p></div>
+          <div class="seg" id="rc-hours" aria-label="Hours shown"></div>
+        </div>
+        <div class="pj-stats" id="rc-stats"></div>
+        <div class="legend" id="rc-legend"></div>
+        <div class="chart" id="ch-recent"></div>
+        <h3 class="fc-h">When you used more than usual</h3>
+        <div class="table-wrap"><table id="tb-recent"></table></div>
+        <p class="sub" id="rc-note" style="margin:12px 0 0"></p>
+      </div>
       <div class="card" id="bl-card">
         <div class="card-head">
           <div><h2 id="bl-title">Your last 3 bills</h2><p class="sub" id="bl-sub"></p></div>
-          <div class="seg" id="bl-basis" hidden></div>
+          <div class="bl-controls"><div class="seg" id="bl-basis" hidden></div><div class="seg" id="bl-count" aria-label="Number of bills"></div></div>
+        </div>
+        <div id="bl-many" hidden>
+          <div class="legend" id="bl-legend"></div>
+          <div class="chart" id="ch-bills"></div>
+          <div class="table-wrap"><table id="tb-bills"></table></div>
         </div>
         <div class="bill-grid" id="bl-grid"></div>
         <p class="sub" id="bl-note" style="margin:12px 0 0"></p>
       </div>
-      <div class="card"><h2>Key findings</h2><ul class="insights" id="insights"></ul></div>
+      <div class="card"><h2>Key findings</h2><p class="sub" id="insights-sub"></p><ul class="insights" id="insights"></ul></div>
 
       <div class="card">
         <div class="card-head">
@@ -124,8 +144,30 @@
       </div>
 
       <div class="grid2">
-        <div class="card"><h2>Unusually high days</h2><p class="sub">Over 1.5× the median of the surrounding four weeks</p><div class="table-wrap"><table id="tb-unusual"></table></div></div>
-        <div class="card"><h2>Highest-use days</h2><p class="sub">Top 10 complete days</p><div class="table-wrap"><table id="tb-top"></table></div></div>
+        <div class="card"><h2>Unusually high days</h2><p class="sub">Over 1.5× the median of the surrounding four weeks, in the selected period</p><div class="table-wrap"><table id="tb-unusual"></table></div></div>
+        <div class="card"><h2>Highest-use days</h2><p class="sub">Top 10 complete days in the selected period</p><div class="table-wrap"><table id="tb-top"></table></div></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ FORECASTS -->
+    <section class="page" id="page-forecast" hidden>
+      <div class="page-head">
+        <div><h1>Forecasts</h1><p class="sub">Your usage for the month in progress and the next 12 months, from six forecasting models</p></div>
+      </div>
+      <div class="card" id="fc-empty" hidden><p class="muted" id="fc-empty-msg"></p></div>
+      <div class="card" id="fc-card" hidden>
+        <div class="card-head">
+          <div><h2>Monthly forecast</h2><p class="sub" id="fc-sub"></p></div>
+          <div class="seg" id="fc-model" aria-label="Model to chart"></div>
+        </div>
+        <div class="legend" id="fc-legend"></div>
+        <div class="chart" id="ch-fc"></div>
+        <p class="sub" id="fc-chart-note" style="margin:4px 0 0"></p>
+        <h3 class="fc-h">Seasonal outlook <span class="muted" id="fc-season-model"></span></h3>
+        <div class="pj-stats" id="fc-seasons"></div>
+        <h3 class="fc-h">How the models compare</h3>
+        <div class="table-wrap"><table id="tb-fc"></table></div>
+        <p class="sub" id="fc-note" style="margin:12px 0 0"></p>
       </div>
     </section>
 
@@ -228,7 +270,7 @@
 
       <div class="card">
         <div class="card-head">
-          <div><h2>1. Pick a scenario</h2><p class="sub">Start from a preset or build your own below</p></div>
+          <div><h2>1. Pick a scenario</h2><p class="sub">Start from a preset or build your own below. Not sure what to move? See <a href="#sh-appl" id="sh-appl-link">which appliances matter</a>.</p></div>
         </div>
         <div class="chips" id="sh-presets"></div>
       </div>
@@ -241,6 +283,8 @@
           <span style="--c:var(--from)">Move usage from</span><span style="--c:var(--to)">Move usage to</span>
           <span class="muted">Price rows: stronger shade = pricier</span>
         </div>
+        <div class="pj-stats" id="sh-kwh"></div>
+        <p class="sub" id="sh-kwh-note" style="margin:4px 0 0"></p>
       </div>
 
       <div class="card">
@@ -254,6 +298,9 @@
             </div>
           </div>
           <div class="field"><label>On</label><div class="seg" id="sh-days"></div></div>
+          <div class="field"><label for="sh-base">Always-on load (can't be moved)</label>
+            <div class="slider-row base-row"><input type="number" id="sh-base" min="0" max="5000" step="10" inputmode="numeric"><span class="muted">W</span>
+              <button class="btn small" type="button" id="sh-base-reset">Use measured</button></div></div>
           <div class="field"><label>Period</label><div class="seg" data-bind="range"></div></div>
           <div class="field"><label>Show amounts as</label><div class="seg" data-bind="basis"></div></div>
         </div>
@@ -266,7 +313,7 @@
         <div class="card">
           <h2>Your average day, before and after</h2>
           <p class="sub">kWh per hour on the days the shift applies to</p>
-          <div class="legend"><span class="line" style="--c:var(--text-secondary)">Before (dashed)</span><span class="line" style="--c:var(--s3)">After shift</span><span style="--c:color-mix(in srgb, var(--from) 30%, transparent)">From hours</span><span style="--c:color-mix(in srgb, var(--to) 30%, transparent)">To hours</span></div>
+          <div class="legend"><span class="line" style="--c:var(--text-secondary)">Before (dashed)</span><span class="line" style="--c:var(--s3)">After shift</span><span class="line" style="--c:var(--axis)">Always-on (stays put)</span><span style="--c:color-mix(in srgb, var(--from) 30%, transparent)">From hours</span><span style="--c:color-mix(in srgb, var(--to) 30%, transparent)">To hours</span></div>
           <div class="chart" id="ch-shift-profile"></div>
         </div>
         <div class="card">
@@ -275,7 +322,15 @@
           <div class="chart" id="ch-shift-monthly" style="margin-top:30px"></div>
         </div>
       </div>
-      <p class="footnote">Assumptions: usage is moved within the same calendar day, taken from each "from" hour in proportion to what you used then, and spread evenly across the "to" hours. Total kWh doesn't change, so Tiered costs stay the same.</p>
+      <div class="card" id="sh-appl">
+        <h2>Which appliances are worth moving?</h2>
+        <p class="sub" id="sh-appl-sub"></p>
+        <div class="appl-periods" id="sh-appl-periods"></div>
+        <div class="table-wrap"><table id="tb-appl"></table></div>
+        <p class="sub" id="sh-appl-note" style="margin:12px 0 0"></p>
+      </div>
+
+      <p class="footnote">Assumptions: only usage above your always-on load can move (fridges, freezers, network gear and standby keep running every hour). Usage is moved within the same calendar day, taken from each "from" hour in proportion to its movable part, and spread evenly across the "to" hours. Total kWh doesn't change, so Tiered costs stay the same.</p>
     </section>
 
     <!-- ============================================================ DATA -->
@@ -417,6 +472,17 @@
           <button class="btn danger" type="button" id="ad-inv-off">Close sign-ups</button>
         </form>
         <p class="form-msg" id="ad-inv-msg" role="status"></p>
+      </div>
+      <div class="card">
+        <h2>Site name</h2>
+        <p class="sub">The title and subtitle in the header and the browser tab, for everyone (the login page too).</p>
+        <form id="ad-site-form" class="inline-form" novalidate>
+          <label class="fld">Title<input name="site_title" maxlength="40" autocomplete="off" required></label>
+          <label class="fld">Subtitle <small class="muted">optional</small><input name="site_subtitle" maxlength="60" autocomplete="off"></label>
+          <button class="btn primary" type="submit">Save</button>
+          <button class="btn" type="button" id="ad-site-reset">Reset to defaults</button>
+        </form>
+        <p class="form-msg" id="ad-site-msg" role="status"></p>
       </div>
       <div class="card">
         <div class="card-head"><div><h2>Users</h2><p class="sub" id="ad-users-sub"></p></div></div>

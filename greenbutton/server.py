@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, request, send_from_directory
@@ -24,46 +24,76 @@ STATIC = {"app.js", "app.css"}
 COOKIE = "gb_session"
 MAX_FILE_MB = 25
 MAX_FILES = 30
+MAX_UPLOAD_MB = 100          # one upload request in total (nginx allows the same)
+MAX_BODY_BYTES = 64 * 1024   # every other request (JSON forms)
+MAX_READINGS_PER_USER = 400_000   # about 15 years of hourly use and solar
+MAX_BILLS_PER_USER = 600
+UPLOAD_SLOTS = 2             # uploads parsed at the same time (an XML file takes ~10x its size in memory)
 TRUSTED_PROXIES = {"127.0.0.1", "::1"}
 
 
 class RateLimiter:
-    """In-memory sliding window: at most `limit` events per `window` seconds per key."""
+    """In-memory sliding window: at most `limit` events per `window` seconds per key.
+    Keys with no recent events are dropped, so memory stays bounded however many keys are tried."""
+
+    MAX_KEYS = 50_000
 
     def __init__(self, limit: int, window: float):
         self.limit, self.window = limit, window
-        self.events: dict[str, deque] = defaultdict(deque)
+        self.events: dict[str, deque] = {}
         self.lock = threading.Lock()
 
-    def blocked(self, key: str) -> bool:
-        now = time.monotonic()
-        with self.lock:
-            q = self.events[key]
+    def _prune(self, key: str, now: float) -> deque | None:
+        q = self.events.get(key)
+        if q is not None:
             while q and q[0] < now - self.window:
                 q.popleft()
-            return len(q) >= self.limit
+            if not q:
+                del self.events[key]
+                return None
+        return q
+
+    def blocked(self, key: str) -> bool:
+        key = key[:200]
+        with self.lock:
+            q = self._prune(key, time.monotonic())
+            return q is not None and len(q) >= self.limit
 
     def hit(self, key: str) -> None:
+        key = key[:200]
+        now = time.monotonic()
         with self.lock:
-            self.events[key].append(time.monotonic())
+            if len(self.events) >= self.MAX_KEYS:
+                for k in list(self.events):
+                    self._prune(k, now)
+                while len(self.events) >= self.MAX_KEYS:  # still full: forget the oldest keys
+                    del self.events[next(iter(self.events))]
+            q = self.events.setdefault(key, deque())
+            q.append(now)
+            if len(q) > self.limit:
+                q.popleft()  # only the last `limit` events matter
 
     def clear(self, key: str) -> None:
         with self.lock:
-            self.events.pop(key, None)
+            self.events.pop(key[:200], None)
 
 
 def create_app(cfg: dict) -> Flask:
     app = Flask(__name__, static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = (MAX_FILE_MB * MAX_FILES + 1) * 1024 * 1024
+    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
     rates = RateBook.from_config(cfg.get("prices"))
     web = cfg.get("web") or {}
     build_lock = threading.Lock()
+    upload_slots = threading.BoundedSemaphore(UPLOAD_SLOTS)
     login_fail = RateLimiter(int(web.get("login_attempts", 8)), 15 * 60)   # per IP+username
     login_ip = RateLimiter(40, 15 * 60)                                     # per IP, any username
     signups = RateLimiter(5, 60 * 60)                                       # per IP
     uploads = RateLimiter(60, 60 * 60)                                      # files per user
     alectra_saves = RateLimiter(6, 60 * 60)                                 # detail changes per user
     name_checks = RateLimiter(60, 10 * 60)                                  # username checks per IP
+    api_ip = RateLimiter(int(web.get("api_requests_per_minute", 300)), 60)  # any API call, per IP
+    pw_checks = RateLimiter(10, 15 * 60)                                    # wrong current password, per user
+    user_logins = RateLimiter(30, 60 * 60)                                  # successful logins, per user
     root = Path(__file__).resolve().parent.parent
     key_file = autodownload.key_path(cfg, root)
 
@@ -114,6 +144,19 @@ def create_app(cfg: dict) -> Flask:
         return resp
 
     @app.before_request
+    def _limits():
+        """Small bodies except for uploads, and a per-IP cap on API calls."""
+        if request.path != "/api/upload":
+            request.max_content_length = MAX_BODY_BYTES
+            if (request.content_length or 0) > MAX_BODY_BYTES:
+                return error("Request too large.", 413)
+        if request.path.startswith("/api/"):
+            ip = client_ip()
+            if api_ip.blocked(ip):
+                return error("Too many requests. Wait a minute and try again.", 429)
+            api_ip.hit(ip)
+
+    @app.before_request
     def _csrf():
         """State-changing API calls must come from our own page: fetch() adds X-GB, which a
         cross-site form can't, and a browser-sent Origin must match the host."""
@@ -156,7 +199,19 @@ def create_app(cfg: dict) -> Flask:
         return login_required(wrapper)
 
     def body() -> dict:
-        return request.get_json(silent=True) or {}
+        b = request.get_json(silent=True)
+        return b if isinstance(b, dict) else {}
+
+    def check_current_password(u: auth.User, password: str):
+        """For password-confirmed actions: None if right, else an error response (rate-limited)."""
+        key = str(u.id)
+        if pw_checks.blocked(key):
+            return error("Too many wrong passwords. Wait 15 minutes and try again.", 429)
+        if not auth.authenticate(conn(), u.username, password):
+            pw_checks.hit(key)
+            return error("Wrong password.", 403)
+        pw_checks.clear(key)
+        return None
 
     # -------------------------------------------------------------- page
     @app.get("/")
@@ -177,14 +232,15 @@ def create_app(cfg: dict) -> Flask:
     @app.get("/api/me")
     def api_me():
         u = current_user()
+        site = db.get_site(conn())
         if not u:
-            return jsonify({"user": None, "signup": bool(db.get_setting(conn(), "invite_code"))})
-        return jsonify({"user": u.public()})
+            return jsonify({"user": None, "signup": bool(db.get_setting(conn(), "invite_code")), "site": site})
+        return jsonify({"user": u.public(), "site": site})
 
     @app.post("/api/login")
     def api_login():
         b = body()
-        name, pw = auth.normalize_username(str(b.get("username", ""))), str(b.get("password", ""))
+        name, pw = auth.normalize_username(str(b.get("username", ""))[:64]), str(b.get("password", ""))[:1024]
         ip = client_ip()
         key = f"{ip}|{name}"
         if login_fail.blocked(key) or login_ip.blocked(ip):
@@ -197,6 +253,9 @@ def create_app(cfg: dict) -> Flask:
         login_fail.clear(key)
         if u.blocked:
             return error("This account has been blocked. Contact the site's administrator.", 403)
+        if user_logins.blocked(str(u.id)):
+            return error("Too many logins for this account. Try again later.", 429)
+        user_logins.hit(str(u.id))
         token = auth.create_session(conn(), u.id)
         return set_session_cookie(jsonify({"user": u.public()}), token)
 
@@ -247,8 +306,9 @@ def create_app(cfg: dict) -> Flask:
     @login_required
     def api_password(u: auth.User):
         b = body()
-        if not auth.authenticate(conn(), u.username, str(b.get("current", ""))):
-            return error("Your current password is wrong.", 403)
+        bad = check_current_password(u, str(b.get("current", ""))[:1024])
+        if bad:
+            return error("Your current password is wrong.", 403) if bad[1] == 403 else bad
         try:
             auth.set_password(conn(), u.id, str(b.get("new", "")), keep_session=request.cookies.get(COOKIE))
         except auth.AuthError as exc:
@@ -267,34 +327,62 @@ def create_app(cfg: dict) -> Flask:
     @app.post("/api/delete-data")
     @login_required
     def api_delete_data(u: auth.User):
-        if not auth.authenticate(conn(), u.username, str(body().get("password", ""))):
-            return error("Wrong password.", 403)
+        bad = check_current_password(u, str(body().get("password", ""))[:1024])
+        if bad:
+            return bad
         n = Store(conn(), u.id).delete_all()
         return jsonify({"ok": True, "deleted": n})
 
     @app.post("/api/delete-account")
     @login_required
     def api_delete_account(u: auth.User):
-        if not auth.authenticate(conn(), u.username, str(body().get("password", ""))):
-            return error("Wrong password.", 403)
+        bad = check_current_password(u, str(body().get("password", ""))[:1024])
+        if bad:
+            return bad
         auth.delete_user(conn(), u.id)
         resp = jsonify({"ok": True})
         resp.delete_cookie(COOKIE, path=cookie_path())
         return resp
 
     # -------------------------------------------------------------- data
+    building: dict[int, dict] = {}  # user id -> how far their dashboard build has got, for the loading screen
+
     @app.get("/api/data")
     @login_required
     def api_data(u: auth.User):
         try:
-            with build_lock:  # one rebuild at a time keeps memory use predictable
-                blob = dashboards.get(conn(), u, rates)
+            blob = dashboards.cached(conn(), u, rates)
+            if blob is None:  # rebuild: one at a time keeps memory use predictable; never wait forever
+                building[u.id] = {"pct": 0, "step": "Waiting for another dashboard build to finish", "started": time.time()}
+                try:
+                    if not build_lock.acquire(timeout=60):
+                        return error("The server is busy building dashboards. Try again in a minute.", 503)
+                    try:
+                        def progress(f, label):
+                            building[u.id] = {**building[u.id], "pct": round(min(1.0, f) * 100), "step": label}
+                        progress(0, "Starting")
+                        blob = dashboards.get(conn(), u, rates, progress=progress)
+                    finally:
+                        build_lock.release()
+                finally:
+                    building.pop(u.id, None)
         except dashboards.NotEnoughData as exc:
             return jsonify({"empty": True, "message": str(exc)})
+        size = str(int.from_bytes(blob[-4:], "little"))  # gzip stores the uncompressed length at its end
         if "gzip" in request.headers.get("Accept-Encoding", ""):
-            return Response(blob, mimetype="application/json", headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+            return Response(blob, mimetype="application/json",
+                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding", "X-GB-Size": size})
         import gzip
-        return Response(gzip.decompress(blob), mimetype="application/json")
+        return Response(gzip.decompress(blob), mimetype="application/json", headers={"X-GB-Size": size})
+
+    @app.get("/api/data/progress")
+    @login_required
+    def api_data_progress(u: auth.User):
+        """How far the user's dashboard build has got (polled by the loading screen while /api/data runs)."""
+        b = building.get(u.id)
+        if not b:
+            return jsonify({"building": False})
+        return jsonify({"building": True, "pct": b["pct"], "step": b["step"], "elapsed": round(time.time() - b["started"], 1)})
 
     # -------------------------------------------------------------- automatic download from Alectra
     @app.get("/api/alectra")
@@ -362,8 +450,17 @@ def create_app(cfg: dict) -> Flask:
             return error("Choose one or more Green Button XML files.")
         if len(files) > MAX_FILES:
             return error(f"Upload at most {MAX_FILES} files at a time.")
+        if not upload_slots.acquire(timeout=30):
+            return error("The server is busy reading other uploads. Try again in a minute.", 503)
+        try:
+            return _upload(u, files)
+        finally:
+            upload_slots.release()
+
+    def _upload(u: auth.User, files):
         results, total = [], 0
         st = Store(conn(), u.id)
+        n_readings, n_bills = st.count(), len(st.bills())
         for f in files:
             name = Path(f.filename or "file.xml").name[:255]
             uploads.hit(str(u.id))
@@ -387,6 +484,12 @@ def create_app(cfg: dict) -> Flask:
             if not usable and not bills:
                 results.append({"file": name, "error": "No electricity readings or bills found in this file."})
                 continue
+            if n_readings + len(usable) > MAX_READINGS_PER_USER or n_bills + len(bills) > MAX_BILLS_PER_USER:
+                results.append({"file": name, "error": "Your account has reached its storage limit. "
+                                "Delete old data on the Account page, or ask the administrator."})
+                continue
+            n_readings += len(usable)
+            n_bills += len(bills)
             res = {"file": name, "readings": 0, "bills": 0}
             if usable:
                 res["readings"] = st.add(usable, name, kind="upload", sha256=hashlib.sha256(data).hexdigest())
@@ -428,7 +531,19 @@ def create_app(cfg: dict) -> Flask:
                 "hours": r["hours"], "data_from": _local_date(r["first_reading"]),
                 "data_to": _local_date(r["last_reading"]), "bills": r["bills"], "auto": link,
                 "is_you": r["id"] == u.id})
-        return jsonify({"users": users, "invite_code": db.get_setting(c, "invite_code"), "alectra": f is not None})
+        return jsonify({"users": users, "invite_code": db.get_setting(c, "invite_code"), "alectra": f is not None,
+                        "site": db.get_site(c), "site_default": db.DEFAULT_SITE})
+
+    @app.post("/api/admin/site")
+    @admin_required
+    def api_admin_site(u: auth.User):
+        b = body()
+        try:
+            site = db.set_site(conn(), str(b.get("title", ""))[:200], str(b.get("subtitle", ""))[:200])
+        except ValueError as exc:
+            return error(str(exc))
+        app.logger.info("site title changed by %s", u.username)
+        return jsonify({"ok": True, "site": site})
 
     @app.post("/api/admin/invite")
     @admin_required
@@ -502,9 +617,7 @@ def parse_upload(data: bytes) -> tuple[list, list]:
     head = data.lstrip(b"\xef\xbb\xbf \t\r\n")
     if not head.startswith(b"<"):
         raise parser.ParseError("This isn't an XML file. Download the Green Button file in XML format.")
-    if b"<!DOCTYPE" in data[:4096].upper() or b"<!ENTITY" in data.upper():
-        raise parser.ParseError("XML files with a DOCTYPE aren't accepted.")
-    try:
+    try:  # the parser refuses DTDs and out-of-range numbers
         return parser.parse_green_button(data)
     except parser.ParseError:
         raise
@@ -520,5 +633,8 @@ def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8740, threads: int = 6
     app = create_app(cfg)
     print(f"Home Energy web app on http://{host}:{port}/")
     # Proxy headers (X-Real-IP, X-Forwarded-Proto/Prefix) are read by the app, and only from 127.0.0.1.
+    # Limits so slow or abandoned connections can't pile up (nginx in front buffers and times out too).
     wserve(app, host=host, port=port, threads=threads,
-           max_request_body_size=app.config["MAX_CONTENT_LENGTH"], ident="home-energy")
+           max_request_body_size=app.config["MAX_CONTENT_LENGTH"], max_request_header_size=64 * 1024,
+           connection_limit=200, channel_timeout=60, cleanup_interval=15, asyncore_use_poll=True,
+           ident="home-energy")

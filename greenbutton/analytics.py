@@ -63,7 +63,9 @@ def _r(x: float, nd: int = 2) -> float:
 
 
 def analyze(readings: list[Reading], rates: RateBook | None = None,
-            received: list[Reading] | None = None) -> dict:
+            received: list[Reading] | None = None, progress=None) -> dict:
+    """`progress(fraction, label)`, if given, is told how far the analysis has got (0 to 1)."""
+    progress = progress or (lambda f, label: None)
     if not readings:
         raise ValueError("no readings to analyse; import or download data first")
     rates = rates or RateBook()
@@ -297,6 +299,9 @@ def analyze(readings: list[Reading], rates: RateBook | None = None,
     heatmap = {"dates": [d.isoformat() for d in days], "values": [[_r(v, 3) for v in by_day[d]] for d in days]}
 
     actual_cost = [r.cost for r in readings if r.cost is not None]
+    progress(0.3, "Projecting this month on each plan")
+    projection = project_month(by_day, complete_days, rates)
+    forecasts = _forecasts(by_day, complete_days, lambda f, label: progress(0.35 + 0.65 * f, label))
     result = {
         "summary": {
             "start": first.isoformat(), "end": (last + timedelta(hours=1)).isoformat(),
@@ -319,13 +324,22 @@ def analyze(readings: list[Reading], rates: RateBook | None = None,
         "daily": daily, "monthly": monthly, "profile": profile, "by_dow": by_dow,
         "unusual_days": unusual[:15], "top_days": top_days, "trends": trends, "heatmap": heatmap,
         "seasons": season_list, "season_norms": norms, "season_compare": season_compare,
-        "projection": project_month(by_day, complete_days, rates),
+        "projection": projection,
+        "forecasts": forecasts,
     }
     if received:
         rec_h = _hourly(received)
         result["summary"]["exported_kwh"] = _r(sum(rec_h.values()))
     result["insights"] = _insights(result)
     return result
+
+
+def _forecasts(by_day, complete_days, progress=None):
+    from . import forecast  # imports numpy/statsmodels when they're installed
+    try:
+        return forecast.build(dict(by_day), list(complete_days), progress=progress)
+    except Exception:  # noqa: BLE001 - forecasts are extra; never break the dashboard
+        return None
 
 
 # ===================================================================== month-end projection
@@ -414,6 +428,20 @@ def project_month(by_day: dict, complete_days: list[date], rates: RateBook) -> d
     actual = {d: by_day[d] for d in complete if _month_start(d) == month}
     elapsed = (cutoff - month).days + 1 if cutoff >= month else 0
 
+    # SARIMA (monthly seasonal ARIMA, see forecast.py) sets the month's total when there is enough
+    # history; the recent-level forecast still spreads it over the days and hours so each plan can be priced.
+    from . import forecast
+    totals = {d: sum(v) for d, v in by_day.items()}
+    method, rate = "recent", None
+    if fc["days"]:
+        rate = forecast.month_rate("sarima", totals, complete, month)
+    if rate is not None:
+        rem_recent = sum(sum(v) for v in fc["days"].values())
+        if rem_recent > 0:
+            k = rate * len(fc["days"]) / rem_recent
+            fc["days"] = {d: [v * k for v in hrs] for d, hrs in fc["days"].items()}
+            method = "sarima"
+
     # Backtest: forecast each earlier complete month from the same day of the month, using only the
     # data available then. The spread of those errors gives the projection range.
     ratios, month_errs = [], []
@@ -423,11 +451,19 @@ def project_month(by_day: dict, complete_days: list[date], rates: RateBook) -> d
         mdays = [m + timedelta(days=i) for i in range(mdim)]
         nxt = m + timedelta(days=mdim)
         if all(d in complete for d in mdays):
-            bt = _forecast(by_day, complete, m + timedelta(days=elapsed - 1), m)
-            if bt and bt["days"]:
-                pred = sum(sum(v) for v in bt["days"].values())
-                act = sum(sum(by_day[d]) for d in bt["days"])
-                known = sum(sum(by_day[d]) for d in mdays if d not in bt["days"])
+            cut = m + timedelta(days=elapsed - 1)
+            todo = [d for d in mdays if d > cut]
+            pred = None
+            if method == "sarima":
+                r = forecast.month_rate("sarima", totals, complete, m)
+                pred = r * len(todo) if r is not None and todo else None
+            else:
+                bt = _forecast(by_day, complete, cut, m)
+                if bt and bt["days"]:
+                    pred = sum(sum(v) for v in bt["days"].values())
+            if pred:
+                act = sum(totals[d] for d in todo)
+                known = sum(totals[d] for d in mdays if d not in todo)
                 ratios.append(act / pred)
                 month_errs.append(abs((known + pred) / (known + act) - 1))
         m = nxt
@@ -481,6 +517,7 @@ def project_month(by_day: dict, complete_days: list[date], rates: RateBook) -> d
         "to_date": {b: {p: _r(v) for p, v in to_date[b].items()} for b in ("cost", "bill")},
         "projected": {b: {p: _r(v) for p, v in priced[b].items()} for b in ("cost", "bill")},
         "low": scaled(lo_r), "high": scaled(hi_r),
+        "method": method, "sarima_daily_kwh": _r(rate) if method == "sarima" else None,
         "seasonal_drift_pct": _r((fc["drift"] - 1) * 100, 1),
         "recent_weekday_kwh": _r(fc["level"][False]), "recent_offday_kwh": _r(fc["level"][True]),
         "backtest_months": len(month_errs),

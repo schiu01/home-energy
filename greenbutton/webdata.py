@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 
 from .analytics import _hourly
-from .parser import Reading
+from .parser import Reading, to_local
 from .rates import (PERIOD_LABELS, RateBook, is_off_day, tier_threshold, tou_period,
                     ulo_period)
 
@@ -62,6 +62,7 @@ def build(analysis: dict, readings: list[Reading], rates: RateBook, *, current_p
     ref_hours = [datetime(ref.year, ref.month, ref.day, h) for h in range(24)]
 
     web_analysis = {k: v for k, v in analysis.items() if k != "heatmap"}
+    recent = recent_readings(readings)
     return {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "last_import": last_import,
@@ -76,6 +77,7 @@ def build(analysis: dict, readings: list[Reading], rates: RateBook, *, current_p
         } for s in schedules],
         "months": months,
         "days": days,
+        "recent": recent,
         "reference_day": {
             "date": ref.isoformat(), "season": "summer" if 5 <= ref.month <= 10 else "winter",
             "tou": "".join(TOU_CODE[tou_period(h)] for h in ref_hours),
@@ -83,3 +85,22 @@ def build(analysis: dict, readings: list[Reading], rates: RateBook, *, current_p
             "schedule": sched_index[rates.at(ref).effective],
         },
     }
+
+
+RECENT_HOURS = 72
+
+
+def recent_readings(readings: list[Reading], hours: int = RECENT_HOURS) -> dict | None:
+    """The newest `hours` of readings at the finest detail stored (Alectra's is hourly), for the power-draw chart.
+
+    Each point is [local start "YYYY-MM-DDTHH:MM", length in minutes, kWh].
+    """
+    fine = [r for r in readings if r.duration <= 3600]
+    if not fine:
+        return None
+    end = max(r.start + timedelta(seconds=r.duration) for r in fine)
+    since = end - timedelta(hours=hours)
+    pts = sorted((r for r in fine if r.start >= since), key=lambda r: r.start)
+    return {"end": to_local(end).strftime("%Y-%m-%dT%H:%M"),
+            "interval_minutes": min(r.duration for r in pts) // 60,
+            "points": [[to_local(r.start).strftime("%Y-%m-%dT%H:%M"), r.duration // 60, round(r.kwh, 4)] for r in pts]}

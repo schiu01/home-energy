@@ -12,6 +12,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SITE=/etc/nginx/sites-available/default
 SNIPPET=/etc/nginx/snippets/greenbutton.conf
+LIMITS=/etc/nginx/conf.d/greenbutton-limits.conf
 OLD_HTPASSWD=/etc/nginx/greenbutton.htpasswd
 UNIT=/etc/systemd/system/greenbutton-web.service
 INCLUDE_LINE="    include snippets/greenbutton.conf;   # Home Energy dashboard"
@@ -64,6 +65,11 @@ BACKUP="$SITE.bak-greenbutton-$(date +%Y%m%d-%H%M%S)"
 cp -p "$SITE" "$BACKUP"
 OLD_SNIPPET=""
 [[ -f "$SNIPPET" ]] && { OLD_SNIPPET="$SNIPPET.bak-$(date +%Y%m%d-%H%M%S)"; cp -p "$SNIPPET" "$OLD_SNIPPET"; }
+grep -qE "include[[:space:]]+/etc/nginx/conf.d/\*\.conf" /etc/nginx/nginx.conf || {
+    echo "/etc/nginx/nginx.conf doesn't include conf.d/*.conf (needed for the rate-limit zones)."; exit 1; }
+OLD_LIMITS=""
+[[ -f "$LIMITS" ]] && { OLD_LIMITS="$LIMITS.bak"; cp -p "$LIMITS" "$OLD_LIMITS"; }
+install -m 644 "$APP_DIR/deploy/nginx-greenbutton-limits.conf" "$LIMITS"
 install -m 644 "$APP_DIR/deploy/nginx-greenbutton.conf" "$SNIPPET"
 if ! grep -q "snippets/greenbutton.conf" "$SITE"; then
     # After "server_name _;" (port 80 default server, LAN/IP access) and after the
@@ -82,6 +88,7 @@ fi
 # 4. Test and reload; roll back on failure.
 if nginx -t; then
     systemctl reload nginx
+    rm -f "$LIMITS.bak"
     [[ -f "$OLD_HTPASSWD" ]] && rm -f "$OLD_HTPASSWD" && echo "Removed the old basic-auth file $OLD_HTPASSWD"
     echo
     echo "Done. Open:"
@@ -90,6 +97,7 @@ if nginx -t; then
 else
     cp -p "$BACKUP" "$SITE"
     [[ -n "$OLD_SNIPPET" ]] && cp -p "$OLD_SNIPPET" "$SNIPPET"
+    if [[ -n "$OLD_LIMITS" ]]; then cp -p "$OLD_LIMITS" "$LIMITS"; else rm -f "$LIMITS"; fi
     echo "nginx config test failed; restored the previous configuration."
     exit 1
 fi

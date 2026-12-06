@@ -391,6 +391,36 @@ def init_schema(conn) -> None:
     set_setting(conn, "schema_version", str(SCHEMA_VERSION))
 
 
+DEFAULT_SITE = {"title": "Home Energy", "subtitle": "Green Button"}
+SITE_LIMITS = {"title": (1, 40), "subtitle": (0, 60)}
+
+
+def clean_site_text(field: str, value: str) -> str:
+    """Site title/subtitle: single line, no control characters, within SITE_LIMITS."""
+    v = " ".join("".join(ch for ch in str(value or "") if ch.isprintable()).split())
+    lo, hi = SITE_LIMITS[field]
+    if not lo <= len(v) <= hi:
+        raise ValueError(f"The {field} must be {lo}–{hi} characters." if lo else f"The {field} can be at most {hi} characters.")
+    return v
+
+
+def get_site(conn) -> dict:
+    """The site's title and subtitle (shown in the header and the browser tab)."""
+    out = dict(DEFAULT_SITE)
+    for k in out:
+        v = get_setting(conn, f"site_{k}")
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def set_site(conn, title: str, subtitle: str) -> dict:
+    t, s = clean_site_text("title", title), clean_site_text("subtitle", subtitle)
+    set_setting(conn, "site_title", t)
+    set_setting(conn, "site_subtitle", s)
+    return {"title": t, "subtitle": s}
+
+
 def get_setting(conn, name: str) -> str | None:
     with conn.cursor() as cur:
         cur.execute("SELECT value FROM settings WHERE name=%s", (name,))

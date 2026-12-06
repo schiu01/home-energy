@@ -17,6 +17,7 @@ from .db import as_dt
 
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 15, 8, 1
 SESSION_DAYS = 30
+MAX_SESSIONS = 20   # per user; logging in again ends the oldest
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
 MIN_PASSWORD = 8
 PASSWORD_RULE = f"at least {MIN_PASSWORD} characters, including a number and a symbol"
@@ -150,6 +151,8 @@ def create_user(conn, username: str, password: str, *, is_admin: bool = False,
 
 
 def authenticate(conn, username: str, password: str) -> User | None:
+    if len(password or "") > 1024 or len(username or "") > 64:
+        return None
     with conn.cursor() as cur:
         cur.execute("SELECT id, password_hash FROM users WHERE username=%s", (normalize_username(username),))
         row = cur.fetchone()
@@ -237,6 +240,11 @@ def create_session(conn, user_id: int) -> str:
         cur.execute("INSERT INTO sessions(token_hash, user_id, expires_at) VALUES (%s,%s,%s)",
                     (_token_hash(token), user_id, datetime.now() + timedelta(days=SESSION_DAYS)))
         cur.execute("DELETE FROM sessions WHERE expires_at < NOW()")
+        cur.execute("SELECT token_hash FROM sessions WHERE user_id=%s ORDER BY created_at DESC, last_seen_at DESC",
+                    (user_id,))
+        old = [r[0] for r in cur.fetchall()[MAX_SESSIONS:]]
+        for th in old:
+            cur.execute("DELETE FROM sessions WHERE token_hash=%s", (th,))
     return token
 
 
